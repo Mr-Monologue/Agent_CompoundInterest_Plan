@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import argparse
 import json
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
+from itertools import pairwise
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -20,8 +21,16 @@ class Source(StrictModel):
     id: str = Field(min_length=1)
     url: HttpUrl
     publisher: str = Field(min_length=1)
-    published_on: date
+    published_on: date | None
     accessed_on: date
+    accessed_at: datetime | None = None
+
+    @model_validator(mode="after")
+    def validate_access_time(self) -> Source:
+        if self.accessed_at is not None and (self.accessed_at.utcoffset() is None
+                                             or self.accessed_at.date() != self.accessed_on):
+            raise ValueError("Access time must be timezone-aware and match access date")
+        return self
 
 
 class Close(StrictModel):
@@ -34,7 +43,7 @@ class Series(StrictModel):
     id: str = Field(min_length=1)
     name: str = Field(min_length=1)
     # Explicit return definition prevents index price changes becoming fund total returns.
-    basis: Literal["PRICE_INDEX", "TOTAL_RETURN_INDEX"]
+    basis: Literal["PRICE_INDEX", "TOTAL_RETURN_INDEX", "UNIT_NAV", "FX_RATE"]
     currency: str = Field(min_length=1)
     closes: list[Close]
 
@@ -51,6 +60,7 @@ class ObservationPacket(StrictModel):
     period_start: date
     period_end: date
     previous_session: date
+    expected_sessions: list[date] | None = None
     sources: list[Source] = Field(min_length=1)
     series: list[Series] = Field(min_length=1)
 
@@ -58,20 +68,28 @@ class ObservationPacket(StrictModel):
     def validate_evidence(self) -> ObservationPacket:
         if not self.period_start <= self.previous_session < self.period_end <= self.as_of:
             raise ValueError("Require start <= previous session < end <= as_of")
+        if self.expected_sessions is not None:
+            days = self.expected_sessions
+            if (not days or days != sorted(set(days)) or days[0] != self.period_start
+                    or days[-1] != self.period_end or self.previous_session not in days):
+                raise ValueError("Expected sessions must be unique, ordered and include endpoints")
         sources = {source.id: source for source in self.sources}
         if len(sources) != len(self.sources):
             raise ValueError("Duplicate source id")
         if len({item.id for item in self.series}) != len(self.series):
             raise ValueError("Duplicate series id")
         for source in self.sources:
-            if not source.published_on <= source.accessed_on <= self.as_of:
+            if (source.accessed_on > self.as_of or
+                    (source.published_on is not None and source.published_on > source.accessed_on)):
                 raise ValueError("Source unavailable at observation cutoff")
         for item in self.series:
             for point in item.closes:
                 point_source = sources.get(point.source_id)
                 if point_source is None:
                     raise ValueError(f"{item.id}: unknown source {point.source_id}")
-                if point.date > point_source.published_on or point.date > self.period_end:
+                if ((point_source.published_on is not None
+                     and point.date > point_source.published_on)
+                        or point.date > point_source.accessed_on or point.date > self.period_end):
                     raise ValueError(
                         f"{item.id}: future observation or inconsistent publication date"
                     )
@@ -88,6 +106,12 @@ class ObservationResult(StrictModel):
     missing_dates: list[date]
     evidence: list[Close]
     interpretation: str
+    path_status: Literal["COMPLETE", "INCOMPLETE", "NOT_REQUESTED"] = "NOT_REQUESTED"
+    max_daily_change_pct: str | None = None
+    max_daily_change_date: date | None = None
+    max_drawdown_pct: str | None = None
+    drawdown_peak_date: date | None = None
+    drawdown_trough_date: date | None = None
 
 
 class ObservationReport(StrictModel):
@@ -118,13 +142,43 @@ def observe(packet: ObservationPacket) -> ObservationReport:
 
         period = change(points, packet.period_start, packet.period_end)
         daily = change(points, packet.previous_session, packet.period_end)
-        interpretation = "仅描述已提供指数, 不能推断全市场、基金收益或买卖时机。"
-        if period is not None and daily is not None:
+        interpretation = ("单位净值变化不自动等于含分红总回报或个人收益。"
+                          if series.basis == "UNIT_NAV" else
+                          "仅描述已提供指数, 不能推断全市场、基金收益或买卖时机。")
+        if series.basis == "FX_RATE":
+            interpretation = "汇率变化按所列报价方向计算。"
+        elif series.basis != "UNIT_NAV" and period is not None and daily is not None:
             if Decimal(period) > 0 and Decimal(daily) < 0:
                 interpretation = "区间上涨、最后交易日回落; 单日下跌不等于整个区间下跌。"
             elif Decimal(period) < 0 and Decimal(daily) > 0:
                 interpretation = "区间下跌、最后交易日反弹; 单日反弹不等于区间趋势反转。"
-        requested = sorted({packet.period_start, packet.previous_session, packet.period_end})
+        requested = (packet.expected_sessions if packet.expected_sessions is not None
+                     else sorted({packet.period_start, packet.previous_session, packet.period_end}))
+        missing = [day for day in requested if day not in points]
+        path_status: Literal["COMPLETE", "INCOMPLETE", "NOT_REQUESTED"] = (
+            "NOT_REQUESTED" if packet.expected_sessions is None
+            else "INCOMPLETE" if missing else "COMPLETE")
+        max_change = None
+        max_change_date = None
+        drawdown = None
+        peak_date = None
+        trough_date = None
+        if path_status == "COMPLETE" and len(requested) >= 2:
+            moves = [(b, (points[b].value / points[a].value - 1) * 100)
+                     for a, b in pairwise(requested)]
+            max_change_date, max_change = max(moves, key=lambda row: abs(row[1]))
+            peak_date = requested[0]
+            worst_peak = peak_date
+            trough_date = peak_date
+            worst = Decimal(0)
+            for day in requested[1:]:
+                if points[day].value > points[peak_date].value:
+                    peak_date = day
+                decline = (points[day].value / points[peak_date].value - 1) * 100
+                if decline < worst:
+                    worst, worst_peak, trough_date = decline, peak_date, day
+            peak_date = worst_peak
+            drawdown = str(worst.quantize(Decimal("0.01")))
         results.append(
             ObservationResult(
                 id=series.id,
@@ -133,14 +187,21 @@ def observe(packet: ObservationPacket) -> ObservationReport:
                 currency=series.currency,
                 period_return_pct=period,
                 last_session_return_pct=daily,
-                missing_dates=[day for day in requested if day not in points],
+                missing_dates=missing,
                 evidence=[points[day] for day in requested if day in points],
                 interpretation=interpretation,
+                path_status=path_status,
+                max_daily_change_pct=(str(max_change.quantize(Decimal("0.01")))
+                                      if max_change is not None else None),
+                max_daily_change_date=max_change_date,
+                max_drawdown_pct=drawdown, drawdown_peak_date=peak_date,
+                drawdown_trough_date=trough_date,
             )
         )
     limitations = [
         "计算校验不等于来源独立核验; 来源与日期由输入提供, 保留 UNVERIFIED。",
         "前一交易日由调用方按相应市场日历提供, 本工具未独立核验交易日历。",
+        "收盘路径最大回撤仅计算已列明的完整交易日, 不含日内波动。",
         "未提供历史分布: 异常分位、统计显著性与未来方向均未判断。",
         "指数变化不是组合收益; 没有持仓穿透和匹配净值, 不能生成持仓归因。",
         "本工具不抓取行情, 不代表数据已更新; 不写入账本、策略或计划。",
@@ -160,6 +221,13 @@ def observe(packet: ObservationPacket) -> ObservationReport:
             else "缺失"
         )
         lines.append(f"{result.name}: 区间 {period_text}; 末日 {day_text}。{result.interpretation}")
+        if result.path_status == "COMPLETE":
+            lines.append(f"  最大单日变化 {result.max_daily_change_pct}% "
+                         f"({result.max_daily_change_date}); 收盘路径最大回撤 "
+                         f"{result.max_drawdown_pct}% "
+                         f"({result.drawdown_peak_date} → {result.drawdown_trough_date})。")
+        elif result.path_status == "INCOMPLETE":
+            lines.append("  日序列不完整, 最大单日变化和周内回撤不计算。")
         if result.missing_dates:
             lines.append("缺少端点: " + ", ".join(map(str, result.missing_dates)))
     lines.extend(limitations)

@@ -44,6 +44,7 @@ def test_missing_endpoint_does_not_forward_fill_or_block_other_series() -> None:
         "zero",
         "nan",
         "source_after_cutoff",
+        "point_after_access",
         "intraday_cutoff",
         "duplicate_series",
     ],
@@ -63,6 +64,9 @@ def test_invalid_evidence_is_rejected(failure: str) -> None:
         point["value"] = "NaN"
     elif failure == "source_after_cutoff":
         data["sources"][0]["accessed_on"] = "2026-11-10"
+    elif failure == "point_after_access":
+        data["sources"][0]["published_on"] = None
+        data["sources"][0]["accessed_on"] = "2026-10-29"
     elif failure == "intraday_cutoff":
         data["as_of"] = "2026-11-09T10:00:00+08:00"
     else:
@@ -90,3 +94,29 @@ def test_daily_command_reports_invalid_file_without_traceback(monkeypatch, capsy
         daily_client.main()
     assert error.value.code == 2
     assert "Invalid observation packet" in capsys.readouterr().err
+
+
+def test_full_path_reports_maximum_day_and_close_drawdown() -> None:
+    data = packet()
+    data["previous_session"] = "2026-11-03"
+    data["sources"][0]["published_on"] = "2026-11-06"
+    data["expected_sessions"] = ["2026-10-30", "2026-11-02", "2026-11-03", "2026-11-06"]
+    data["series"] = [data["series"][0]]
+    data["series"][0]["basis"] = "UNIT_NAV"
+    data["series"][0]["closes"] = [
+        {"date": day, "value": value, "source_id": data["sources"][0]["id"]}
+        for day, value in [("2026-10-30", "100"), ("2026-11-02", "110"),
+                           ("2026-11-03", "99"), ("2026-11-06", "105")]
+    ]
+    report = observe(ObservationPacket.model_validate(data))
+    row = report.results[0]
+    assert row.path_status == "COMPLETE"
+    assert row.max_daily_change_pct == "10.00"
+    assert str(row.max_daily_change_date) == "2026-11-02"
+    assert row.max_drawdown_pct == "-10.00"
+    assert str(row.drawdown_peak_date) == "2026-11-02"
+    assert str(row.drawdown_trough_date) == "2026-11-03"
+    data["series"][0]["closes"].pop(2)
+    row = observe(ObservationPacket.model_validate(data)).results[0]
+    assert row.path_status == "INCOMPLETE"
+    assert row.max_daily_change_pct is None and row.max_drawdown_pct is None
