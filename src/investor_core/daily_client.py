@@ -237,8 +237,50 @@ class DailyClient:
             channel=channel,
         )
 
-    def week(self) -> Json:
+    def week(
+        self,
+        application_week: str | None = None,
+        *,
+        budget: str | None = None,
+        retained: str | None = None,
+    ) -> Json:
         scope = self.scope()
+        if application_week:
+            response = self.get(
+                "/v1/external-subscriptions", **scope, application_week=application_week
+            )
+            if response.get("week_start") != application_week or "totals" not in response:
+                raise AssistantError("当前 Core 未返回指定申请周的统计。")
+            totals = response["totals"]
+            response["display_text"] = (
+                f"{application_week} 申请周, 共 {len(response['items'])} 笔。"
+                f"累计申请 {totals['requested_amount']}, 当前占用 {totals['budget_occupied']} 元。"
+                f"平台待确认 {totals['pending_external_amount']}, 确认待入账 "
+                f"{totals['confirmed_unbooked_amount']}, 已入账 {totals['booked_amount']} 元。"
+            )
+            if budget is not None or retained is not None:
+                if budget is None or retained is None:
+                    raise AssistantError("请同时提供该周预算和明确留存金额。")
+                try:
+                    values = [Decimal(budget), Decimal(retained)]
+                    if not all(
+                        v.is_finite() and v >= 0 and v == v.quantize(Decimal("0.01"))
+                        for v in values
+                    ):
+                        raise ValueError
+                except (ValueError, InvalidOperation):
+                    raise AssistantError("周预算和留存须为非负金额并最多两位小数。") from None
+                occupied = Decimal(totals["budget_occupied"])
+                balance = values[0] - occupied - values[1]
+                response["budget_reconciliation"] = {
+                    "weekly_budget": format(values[0], ".2f"),
+                    "retained": format(values[1], ".2f"),
+                    "unallocated": format(balance, ".2f"),
+                }
+                response["display_text"] += (
+                    f" 按明确周预算 {budget}、留存 {retained} 核算, 差额 {balance:.2f} 元。"
+                )
+            return response
         plans = self.get("/v1/weekly-plans", portfolio_id=scope["portfolio_id"], limit=500)["items"]
         history_may_be_truncated = len(plans) == 500
         plans = [p for p in plans if p["account_id"] == scope["account_id"]]
@@ -547,7 +589,10 @@ def main() -> None:
     refresh.add_argument("--resume", action="store_true")
     sub.add_parser("investment")
     sub.add_parser("context")
-    sub.add_parser("week")
+    week = sub.add_parser("week")
+    week.add_argument("--budget")
+    week.add_argument("--retained")
+    week.add_argument("--application-week", help="按周一日期查看该周申请及后续确认")
     decision = sub.add_parser("decision-review", aliases=["查看人工决定复盘"])
     decision.add_argument("--plan")
     plan = sub.add_parser("plan")
@@ -800,6 +845,10 @@ def main() -> None:
                 portfolio_id=client.scope()["portfolio_id"],
                 instrument_code=args.code,
             )
+        elif args.command == "week":
+            if (args.budget or args.retained) and not args.application_week:
+                parser.error("预算和留存需配合 --application-week 使用。")
+            result = client.week(args.application_week, budget=args.budget, retained=args.retained)
         elif args.command == "thesis":
             result = client.get(
                 "/v1/research-thesis",

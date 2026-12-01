@@ -4,7 +4,7 @@
   "channel": "stable",
   "auto_update": true,
   "requires_manual_approval": true,
-  "database_revision": "0046_manual_decisions",
+  "database_revision": "0047_optional_order_plan",
   "minimum_current_version": "0.5.3",
   "notes": "Confirmed manual decisions link immutable evidence and exact plan revisions to execution and review. From 0.44.2: cumulative 0045/0046 add three tables only; no model registration, forward observation, investment approval or ledger rewrite. Production deployment requires explicit confirmation."
 }

@@ -105,7 +105,7 @@ REQUIRED_TABLES = {
     "transaction_drafts",
     "transactions",
 }
-EXPECTED_ALEMBIC_REVISION = "0046_manual_decisions"
+EXPECTED_ALEMBIC_REVISION = "0047_optional_order_plan"
 
 
 def ensure_database_parent(settings: Settings) -> None:
