@@ -41,12 +41,15 @@ investor-core = "investor_core.api.app:main"
 investor-mcp = "investor_mcp.server:main"
 
 [tool.hatch.build.targets.wheel]
-only-include = ["src/investor_core", "src/investor_mcp", "alembic.ini", "migrations"]
+only-include = ["src/investor_core", "src/investor_mcp", "migrations"]
+dev-mode-dirs = ["src"]
 
 [tool.hatch.build.targets.wheel.sources]
 "src" = ""
-"alembic.ini" = "investor_core/_alembic/alembic.ini"
 "migrations" = "investor_core/_alembic/migrations"
+
+[tool.hatch.build.targets.wheel.force-include]
+"alembic.ini" = "investor_core/_alembic/alembic.ini"
 
 [tool.pytest.ini_options]
 addopts = "-q --strict-markers"

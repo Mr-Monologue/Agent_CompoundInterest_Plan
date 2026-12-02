@@ -175,8 +175,8 @@ Linux使用`export INVESTOR_MEDICAL_H_PACKET=/absolute/path/packet.json`及bin�
 
 ## 查询指定买入批次和个人日常简报
 
-用户问“这次买入目前表现怎样”时，读取原实施清单末尾所指的私人证据包，在本地运行
-`investor-assistant research-brief --personal <证据包路径> --batch-only`。省略
+用户问“这次买入目前表现怎样”时，从项目目录或其子目录运行
+`investor-assistant research-brief --personal --batch-only`。省略
 `--batch-only` 同时输出组合影响、各基金的建议和改变条件、原申请周资金以及下一项核查。
 `--end YYYY-MM-DD` 指定净值截止日。逐只取实际可用日，合计取日期交集的最后一天。
 共同端点缺失时只展示可估值的产品。基金份额乘公开单位净值，逐只舍入到分。
@@ -201,7 +201,8 @@ date、verified、source、kind、net_cash 和 shares。现金分红计净现金
 
 ### 用自然语言查询私人简报
 
-首次在独立目录按锁文件安装，运行 `uv sync --locked --all-extras --python 3.11`。
+在干净检出中运行 `uv sync --locked --all-extras --no-editable --python 3.11`，
+即可按锁文件安装项目 wheel。Windows 可从安装环境的 `Scripts` 目录调用以下入口。
 在项目目录内，Codex 直接运行已安装的 `investor-assistant research-brief --personal`。
 “这次买入目前表现怎样”加 `--batch-only`，读取两条原订单、逐只日期、共同端点和含费损益。
 “我的组合有哪些重复和缺口”读取统一简报的股票、发行人、行业和覆盖范围。
