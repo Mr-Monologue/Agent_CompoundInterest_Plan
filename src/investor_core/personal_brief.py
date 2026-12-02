@@ -61,6 +61,20 @@ def collect(code: str, start: date, end: date) -> Json:
     return result
 
 
+def current_quotes(code: str, start: date, end: date, prior: Json) -> Json:
+    observed = collect(code, start, end)
+    if observed.get("observations"):
+        return {**observed, "acquisition": "本次程序联网取得"}
+    saved = prior.get(code, {})
+    if saved.get("observations") and saved.get("source"):
+        return {
+            **saved,
+            "acquisition": "本次取数缺失, 沿用原成功查询",
+            "attempt_error": observed.get("error", "no observations"),
+        }
+    return {**observed, "acquisition": "本次未取得净值"}
+
+
 def unique(rows: list[Json], key: str) -> list[Json]:
     result: dict[str, Json] = {}
     for row in rows:
@@ -196,10 +210,17 @@ def run(
         ):
             raise ValueError("Execution NAV source mismatch")
     start = min(date.fromisoformat(o["nav_date"]) for o in orders)
+    baseline = previous
+    if baseline is None and packet.get("previous_brief"):
+        baseline = path.parent / packet["previous_brief"]
+    prior = load(baseline) if baseline and not (replay and only_batch) else {}
     quotes = (
         load(replay)["quotes"]
         if replay
-        else {code: collect(code, start, end) for code in dict.fromkeys(o["code"] for o in orders)}
+        else {
+            code: current_quotes(code, start, end, prior.get("quotes", {}))
+            for code in dict.fromkeys(o["code"] for o in orders)
+        }
     )
     result = batch(orders, quotes, packet["events"], end)
     lines = ["本次买入批次 (人民币), 查询截止 " + end.isoformat()]
@@ -216,6 +237,7 @@ def run(
                 f"{code} 缺可用估值。含费成本 {order['requested_cny']} 元、"
                 f"其中费用 {order['fee_cny']} 元。"
             )
+        lines.append("本次读取保存的净值包。" if replay else quotes[code]["acquisition"])
         source = quotes.get(code, {}).get("source") or {}
         lines.append(
             "净值来源 "
@@ -231,6 +253,8 @@ def run(
             f"净值日匹配依据 {order['nav_date_source']['url']} "
             f"查询 {order['nav_date_source']['queried_on']}。{order['posted_status']}。"
         )
+    if prior and prior.get("common") != result["common"]:
+        lines.append("与上次相比, 批次共同净值端点或其估值发生变化。")
     t = result["common"]
     if t:
         lines.append(
@@ -251,13 +275,11 @@ def run(
     if not only_batch:
         from investor_core.personal_diagnosis import diagnose
 
-        baseline = previous
-        if baseline is None and packet.get("previous_brief"):
-            baseline = path.parent / packet["previous_brief"]
-        detail = diagnose(
-            path.parent, packet, records, end, result, load(baseline) if baseline else None
-        )
-        lines.extend(detail["lines"])
+        detail = diagnose(path.parent, packet, records, end, result, prior or None)
+        if detail.get("preview"):
+            lines = [*detail["lines"], "", "买入批次收益跟踪", *lines]
+        else:
+            lines.extend(detail["lines"])
         result["diagnosis"] = detail
     result["display_text"] = "\n".join(lines)
     return result

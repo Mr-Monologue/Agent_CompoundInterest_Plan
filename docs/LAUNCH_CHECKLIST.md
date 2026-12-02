@@ -1754,3 +1754,18 @@ PR #227/#228/#229均在Ubuntu763通过/4跳过、Windows767通过及静态门禁
 按请求从既有 `research-brief --personal` 查询批次或统一简报，参数及净值回放见[日常入口](CODEX_DAILY_OPERATIONS.md#查询指定买入批次和个人日常简报)。本机已使用原申请、最终回执、管理人历史净值、八行截图与同季披露验证。个人参数、原始资料及实际输出保存在 Git 排除的私人目录。共同日取日期交集，成本为含费实付，可核实现金流按原订单归属。按代码和报告期对照披露持仓，联接标示底层 ETF；重复回放无新增变化。
 
 本机受影响用例通过，静态检查通过。全库回归仍有两项迁移结构断言及四项 Windows 更新器脚本执行策略失败。六项均已在本轮改动前的提交独立复现；远端 CI 和发布仍未验收。生产联动、远端同步与源码本机试用分别核验；原账本恢复外部受阻。下一次按请求更新公开净值并与最近私人简报比较。
+
+### 个人投资助手日常可用版｜下周金额对照（进行中）
+
+复用现有个人简报入口，真实联网查询与估值回放分别验证。组合估算使用同季季报的目标 ETF 配置占净资产比例，分别计入联接直持与底层发行人、股票、债券和行业，列示前十覆盖与未知部分。新增指定周两案金额对照、渠道条件与决策复核重点。历史留存独立，计划、策略及账户仅供只读研究。日常命令见[日常入口](CODEX_DAILY_OPERATIONS.md#查询指定买入批次和个人日常简报)。旧账本恢复单列外部受阻。
+
+既有回归失败分项保留，未作为源码发布门禁通过依据：
+
+| 测试 | 上轮已复现的原因 |
+|---|---|
+| test_update_migration_preserves_every_existing_table | 旧迁移前后的 external_subscriptions 表定义断言差异 |
+| test_additive_migration_preserves_populated_business_database | 旧迁移的已填充业务库结构比较出现同表定义差异 |
+| test_preflight_from_unrelated_directory_and_missing_database | Windows 执行策略阻止加载更新预检脚本 |
+| test_only_complete_untampered_backups_are_recoverable | Windows 执行策略阻止加载备份校验脚本 |
+| test_full_updater_backup_failure_restarts_without_install_or_restore | Windows 执行策略阻止执行隔离更新脚本 |
+| test_finalizer_preserves_real_isolated_task_definition | Windows 执行策略阻止加载任务收尾脚本 |

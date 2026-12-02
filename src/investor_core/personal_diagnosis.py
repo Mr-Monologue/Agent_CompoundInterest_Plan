@@ -89,33 +89,69 @@ def diagnose(
         changes = []
         if previous["diagnosis"].get("holdings") != holdings:
             changes.append("可见持仓或产品占比证据已更新。")
-        if previous["common"] != result["common"]:
-            changes.append("批次共同估值有更新, 详见共同日及含费损益。")
+
         for code, fingerprint in evidence_hash.items():
             if previous["diagnosis"]["evidence_hash"].get(code) != fingerprint:
                 changes.append(f"{code} 的研究依据或建议已更新。")
         if previous["diagnosis"]["totals"] != totals:
             changes.append("本申请周的执行金额或生产入账状态有更新。")
-        if previous["latest"] != result["latest"] and previous["common"] == result["common"]:
-            changes.append("部分产品的单独估值已更新, 共同端点尚未更新。")
     for key, status in states.items():
         if old_states.get(key) != status:
             changes.append(
                 f"{key.split('/')[-1]} {old_states.get(key, '无此前申请记录')} → {status}。"
             )
 
-    common = result["common"]
-    next_check = (
-        research["next_nav"]
-        if not common or common["day"] <= max(o["nav_date"] for o in order_rows)
-        else research["next_holdings"]
+    next_check = research["next_holdings"]
+    comparison = None
+    earlier = None
+    if packet.get("preview"):
+        from investor_core.personal_preview import preview
+
+        comparison = preview(root, load(root / packet["preview"]), funds, snapshot, records, end)
+        next_check = comparison["next_check"]
+        earlier = previous["diagnosis"].get("preview") if previous else None
+        if not earlier:
+            changes.append("首次量化已披露重合和下周两案, 同季报告补证属于研究更新。")
+        elif any(
+            comparison[k] != earlier.get(k)
+            for k in (
+                "coverage",
+                "shared",
+                "sectors",
+                "issuer",
+                "focus",
+                "scenarios",
+                "assessment",
+                "effects",
+                "recommendation",
+                "next_check",
+                "unknown",
+            )
+        ) or any(
+            comparison["channel"].get(k) != earlier["channel"].get(k)
+            for k in ("original", "alternate", "verified_week_capacity")
+        ):
+            changes.append("下一周方案、渠道依据或披露的组合贡献有更新。")
+    changed_actions = previous is not None and any(
+        previous["diagnosis"]["funds"].get(c, {}).get("action") != f["action"]
+        for c, f in funds.items()
     )
+    judgement = "与上次相比, 已有产品研究倾向没有实质改变。"
+    if earlier and comparison and earlier.get("recommendation") != comparison["recommendation"]:
+        judgement = "下周方案倾向已调整, 见金额对照及改变条件。"
+    elif changed_actions:
+        judgement = "已有产品研究倾向出现调整, 请核对逐只建议与复核条件。"
+    elif previous is None:
+        judgement = "本次记录作为后续研究判断的比较基线。"
     hits = overlaps(funds)
     visible = sum(Decimal(h["weight_pct"]) for h in holdings)
     active = sum(Decimal(h["weight_pct"]) for h in holdings if h["group"] == "主动混合")
     lines = [
         "与上次相比",
-        *(changes or ["同口径数据及研究判断无新增变化。"]),
+        *(changes or ["组合或执行依据未见新增变化。"]),
+        judgement,
+        "下一项核查 " + next_check,
+        *(comparison["lines"] if comparison else []),
         f"申请周 {week[0]} 至 {week[1]}。预算 {totals['budget']} 元, "
         f"已申请 {totals['applied']} 元, "
         f"其中平台已确认 {totals['confirmed']} 元, 尚未生产入账 {totals['unposted']} 元。"
@@ -148,14 +184,16 @@ def diagnose(
         )
         if f.get("channel_source"):
             lines.append("申购公告 " + f["channel_source"])
-    for hit in hits:
+    for hit in [] if comparison else hits:
         owners = hit["holders"]
         detail = "、".join(f"{k} ({v['via']} {v['pct_nav']}%)" for k, v in owners.items())
         lines.append(
             f"{hit['period']} {next(iter(owners.values()))['name']} {hit['security']} {detail}"
         )
-    lines += ["下一项核查 " + next_check, "个人整体收益、留存资金的相对效果均待同口径数据。"]
+    lines.append("个人整体收益、留存资金的相对效果均待同口径数据。")
     return {
+        "preview": comparison,
+        "judgement": judgement,
         "lines": lines,
         "changes": changes,
         "states": states,

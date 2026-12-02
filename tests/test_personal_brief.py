@@ -197,6 +197,10 @@ def test_brief_compares_evidence_and_budget_without_double_count(tmp_path):
     assert original["totals"]["confirmed"] == original["totals"]["applied"] == "10.00"
     previous = dict(result, diagnosis=original)
     assert diagnose(tmp_path, packet, records, end, result, previous)["changes"] == []
+    newer_nav = dict(result, common={"day": end.isoformat(), "pnl": "1.00"})
+    unchanged = diagnose(tmp_path, packet, records, end, newer_nav, previous)
+    assert unchanged["changes"] == [] and unchanged["next_check"] == research["next_holdings"]
+
     fund["action"] = "暂缓新增"
     thesis.write_text(json.dumps(research), encoding="utf8")
     changed = diagnose(tmp_path, packet, records, end, result, previous)
