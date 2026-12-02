@@ -536,6 +536,26 @@ class DailyClient:
         return result
 
 
+def personal_packet_path(requested: Path | bool) -> Path:
+    """Resolve an explicitly requested read-only brief without contacting Core."""
+    if isinstance(requested, Path):
+        return requested
+    configured = os.environ.get("VALUE_DCA_PERSONAL_PACKET")
+    if configured:
+        path = Path(configured).expanduser()
+        if not path.is_file():
+            raise ValueError("Configured VALUE_DCA_PERSONAL_PACKET does not exist")
+        return path
+    cwd = Path.cwd()
+    for folder in (cwd, *cwd.parents):
+        if (folder / "docs" / "LAUNCH_CHECKLIST.md").is_file():
+            path = folder / ".recovery" / "personal" / "daily.json"
+            if path.is_file():
+                return path
+            break
+    raise ValueError("No private packet in the project; configure VALUE_DCA_PERSONAL_PACKET")
+
+
 def main() -> None:
     # Native Windows pipes can default to GBK, which cannot encode all research text.
     # Keep the console's own encoding, but make redirected output lossless UTF-8.
@@ -549,7 +569,10 @@ def main() -> None:
     parser.add_argument("--json", action="store_true", help="Agent internal structured output")
     sub = parser.add_subparsers(dest="command", required=True)
     brief = sub.add_parser("research-brief", help="Fetch public prices and build a research brief")
-    brief.add_argument("--personal", type=Path, help="Read a private evidence packet without Core")
+    brief.add_argument(
+        "--personal", type=Path, nargs="?", const=True, metavar="PACKET",
+        help="Read the project private packet, or an explicit packet path, without Core",
+    )
     brief.add_argument("--previous", type=Path, help="Compare with a saved personal brief")
     brief.add_argument("--batch-only", action="store_true")
     brief.add_argument("--quotes", type=Path, help="Replay quotes from a captured personal brief")
@@ -641,7 +664,8 @@ def main() -> None:
         from investor_core.personal_brief import run
 
         try:
-            result = run(args.personal, args.end, args.quotes, args.batch_only, args.previous)
+            result = run(personal_packet_path(args.personal), args.end, args.quotes,
+                         args.batch_only, args.previous)
         except (OSError, ValueError, KeyError, ArithmeticError, TypeError) as exc:
             parser.exit(2, f"Invalid personal evidence: {exc}\n")
         print(

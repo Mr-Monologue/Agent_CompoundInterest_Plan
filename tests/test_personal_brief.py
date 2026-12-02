@@ -208,3 +208,29 @@ def test_brief_compares_evidence_and_budget_without_double_count(tmp_path):
     report.write_bytes(b"changed")
     with pytest.raises(ValueError, match="evidence mismatch"):
         diagnose(tmp_path, packet, records, end, result, previous)
+
+
+def test_personal_packet_lookup_is_scoped_to_nearest_project(tmp_path, monkeypatch):
+    from investor_core.daily_client import personal_packet_path
+
+    root = tmp_path / "project"
+    (root / "docs").mkdir(parents=True)
+    (root / "docs/LAUNCH_CHECKLIST.md").touch()
+    packet = root / ".recovery/personal/daily.json"
+    packet.parent.mkdir(parents=True)
+    packet.touch()
+    monkeypatch.delenv("VALUE_DCA_PERSONAL_PACKET", raising=False)
+    monkeypatch.chdir(root / "docs")
+    assert personal_packet_path(True) == packet
+    alt = tmp_path / "private.json"
+    alt.touch()
+    monkeypatch.setenv("VALUE_DCA_PERSONAL_PACKET", str(alt))
+    assert personal_packet_path(True) == alt
+    assert personal_packet_path(packet) == packet
+    alt.unlink()
+    with pytest.raises(ValueError, match="does not exist"):
+        personal_packet_path(True)
+    monkeypatch.delenv("VALUE_DCA_PERSONAL_PACKET")
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(ValueError, match="No private packet"):
+        personal_packet_path(True)

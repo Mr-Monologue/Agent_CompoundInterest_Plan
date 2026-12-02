@@ -91,8 +91,16 @@ def diagnose(
             changes.append("可见持仓或产品占比证据已更新。")
 
         for code, fingerprint in evidence_hash.items():
-            if previous["diagnosis"]["evidence_hash"].get(code) != fingerprint:
+            if previous["diagnosis"]["evidence_hash"].get(code) == fingerprint:
+                continue
+            old_fund = previous["diagnosis"]["funds"].get(code, {})
+            if any(
+                old_fund.get(k) != funds[code].get(k)
+                for k in ("period", "sources", "positions", "evidence", "action", "position_source")
+            ):
                 changes.append(f"{code} 的研究依据或建议已更新。")
+            else:
+                changes.append(f"{code} 的说明或复核条件已修订, 研究倾向延续。")
         if previous["diagnosis"]["totals"] != totals:
             changes.append("本申请周的执行金额或生产入账状态有更新。")
     for key, status in states.items():
@@ -121,7 +129,6 @@ def diagnose(
                 "issuer",
                 "focus",
                 "scenarios",
-                "assessment",
                 "effects",
                 "recommendation",
                 "next_check",
@@ -132,6 +139,8 @@ def diagnose(
             for k in ("original", "alternate", "verified_week_capacity")
         ):
             changes.append("下一周方案、渠道依据或披露的组合贡献有更新。")
+        elif comparison["assessment"] != earlier.get("assessment"):
+            changes.append("下周两案的理由或复核条件已重新表述, 金额维持。")
     changed_actions = previous is not None and any(
         previous["diagnosis"]["funds"].get(c, {}).get("action") != f["action"]
         for c, f in funds.items()

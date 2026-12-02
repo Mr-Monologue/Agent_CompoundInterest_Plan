@@ -298,7 +298,9 @@ def test_schema_rejects_implicit_rules_and_nonfinite_thresholds():
 
 
 def test_additive_migration_preserves_populated_business_database(rig):
-    from conftest import migrate_database
+    import sqlite3
+
+    from conftest import assert_optional_plan_dump, migrate_database
     from test_migrations import downgrade_to
 
     db, _, service, _, _, _ = rig
@@ -320,7 +322,10 @@ def test_additive_migration_preserves_populated_business_database(rig):
             )
         )
     ]
-    assert after == before
+    assert_optional_plan_dump(before, after)
+    with sqlite3.connect(db) as c:
+        assert c.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        assert c.execute("PRAGMA foreign_key_check").fetchall() == []
     assert service.register(definition())["status"] == "DRAFT"
 
 

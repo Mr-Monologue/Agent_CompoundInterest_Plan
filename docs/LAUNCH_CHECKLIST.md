@@ -1769,3 +1769,9 @@ PR #227/#228/#229均在Ubuntu763通过/4跳过、Windows767通过及静态门禁
 | test_only_complete_untampered_backups_are_recoverable | Windows 执行策略阻止加载备份校验脚本 |
 | test_full_updater_backup_failure_restarts_without_install_or_restore | Windows 执行策略阻止执行隔离更新脚本 |
 | test_finalizer_preserves_real_isolated_task_definition | Windows 执行策略阻止加载任务收尾脚本 |
+
+### 个人投资助手日常可用版｜标准安装、同步与使用验收（进行中）
+
+固定交付为明确持股差异与实际分散效果的证据要求、修复六项既有回归、在干净环境按锁文件验证官方 PDF 依赖和已安装入口、保全源码与私人材料、正常同步并核验既有 PR/CI，以及接续三句日常查询。生产账本恢复独立外部受阻。沿用既有研究、订单和计算，不新增策略或交易操作。
+
+两项迁移回归比较所有旧数据、字段顺序、完整约束及索引；仅预期两列由非空变为可空，并校验 SQLite 完整性与外键。四项 Windows 行为测试在独立子进程运行，保留防篡改、失败后重启、数据库字节不变及任务 XML 不变等原断言。日常配置发现与三种询问的入口见[日常操作](CODEX_DAILY_OPERATIONS.md#用自然语言查询私人简报)。
