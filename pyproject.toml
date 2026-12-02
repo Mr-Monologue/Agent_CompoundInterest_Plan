@@ -41,7 +41,12 @@ investor-core = "investor_core.api.app:main"
 investor-mcp = "investor_mcp.server:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/investor_core", "src/investor_mcp"]
+only-include = ["src/investor_core", "src/investor_mcp", "alembic.ini", "migrations"]
+
+[tool.hatch.build.targets.wheel.sources]
+"src" = ""
+"alembic.ini" = "investor_core/_alembic/alembic.ini"
+"migrations" = "investor_core/_alembic/migrations"
 
 [tool.pytest.ini_options]
 addopts = "-q --strict-markers"
