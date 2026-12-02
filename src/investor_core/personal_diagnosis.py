@@ -1,0 +1,171 @@
+"""Join dated research, a holdings snapshot and the original weekly execution record."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections import defaultdict
+from datetime import date
+from decimal import Decimal
+from pathlib import Path
+
+from investor_core.personal_brief import Json, load, money, unique
+
+
+def overlaps(funds: dict[str, Json]) -> list[Json]:
+    ownership: dict[tuple[str, str], dict[str, Json]] = defaultdict(dict)
+    for code, fund in funds.items():
+        for row in unique(fund["positions"], "code"):
+            ownership[fund["period"], row["code"]][code] = {
+                "name": row["name"],
+                "pct_nav": row["pct_nav"],
+                "via": fund["position_source"],
+            }
+    return [
+        {"period": period, "security": security, "holders": owners}
+        for (period, security), owners in sorted(ownership.items())
+        if len(owners) > 1
+    ]
+
+
+def diagnose(
+    root: Path, packet: Json, records: Json, end: date, result: Json, previous: Json | None = None
+) -> Json:
+    snapshot = load(root / packet["snapshot"])
+    research = load(root / packet["diagnosis"])
+    if max(research["compiled_on"], snapshot["asof"][:10], records["updated_on"]) > end.isoformat():
+        raise ValueError("Evidence postdates requested brief")
+    holdings = unique(snapshot["holdings"], "code")
+    funds = {h["code"]: research["funds"][h["code"]] for h in holdings}
+    for fund in funds.values():
+        if fund["period"] > research["compiled_on"] or not fund["sources"]:
+            raise ValueError("Missing dated disclosure")
+        for doc in fund["sources"]:
+            digest = hashlib.sha256((root / doc["file"]).read_bytes()).hexdigest()
+            if digest != doc["sha256"] or doc["period"] != fund["period"]:
+                raise ValueError("Research evidence mismatch")
+
+    order_rows = unique(records["orders"], "external_order_number")
+    if any(o["platform_status"] not in {"交易进行中", "买入成功"} for o in order_rows):
+        raise ValueError("Reconcile changed order state against the weekly budget first")
+    applied = sum(Decimal(str(o["requested_cny"])) for o in order_rows)
+    confirmed = sum(
+        Decimal(str(o["requested_cny"])) for o in order_rows if o["platform_status"] == "买入成功"
+    )
+    unposted = sum(
+        Decimal(str(o["requested_cny"]))
+        for o in order_rows
+        if o["posted_status"] == "平台已确认、尚未生产入账"
+    )
+    held = sum(Decimal(str(v)) for v in records["held_cny"].values())
+    budget = Decimal(str(records["budget_cny"]))
+    additional = Decimal(str(records["additional_planned_cny"]))
+    if applied + held + additional != budget:
+        raise ValueError("Weekly budget does not reconcile")
+    week = records["week"]
+    if not all(week[0] <= o["submitted_at"][:10] <= week[1] for o in order_rows):
+        raise ValueError("Order belongs to a different application week")
+    totals = {
+        "week": week,
+        "budget": money(budget),
+        "applied": money(applied),
+        "confirmed": money(confirmed),
+        "unposted": money(unposted),
+        "held": money(held),
+        "additional": money(additional),
+    }
+    states = {o["submitted_at"] + "/" + o["code"]: o["platform_status"] for o in order_rows}
+    evidence_hash = {
+        code: hashlib.sha256(json.dumps(fund, sort_keys=True).encode()).hexdigest()
+        for code, fund in funds.items()
+    }
+    if previous is None:
+        old_states = states
+        changes = [packet["baseline_note"]]
+    else:
+        if previous["end"] > end.isoformat() or previous["diagnosis"]["totals"]["week"] != week:
+            raise ValueError("Comparison requires an earlier brief for the same application week")
+        old_states = previous["diagnosis"]["states"]
+        changes = []
+        if previous["diagnosis"].get("holdings") != holdings:
+            changes.append("可见持仓或产品占比证据已更新。")
+        if previous["common"] != result["common"]:
+            changes.append("批次共同估值有更新, 详见共同日及含费损益。")
+        for code, fingerprint in evidence_hash.items():
+            if previous["diagnosis"]["evidence_hash"].get(code) != fingerprint:
+                changes.append(f"{code} 的研究依据或建议已更新。")
+        if previous["diagnosis"]["totals"] != totals:
+            changes.append("本申请周的执行金额或生产入账状态有更新。")
+        if previous["latest"] != result["latest"] and previous["common"] == result["common"]:
+            changes.append("部分产品的单独估值已更新, 共同端点尚未更新。")
+    for key, status in states.items():
+        if old_states.get(key) != status:
+            changes.append(
+                f"{key.split('/')[-1]} {old_states.get(key, '无此前申请记录')} → {status}。"
+            )
+
+    common = result["common"]
+    next_check = (
+        research["next_nav"]
+        if not common or common["day"] <= max(o["nav_date"] for o in order_rows)
+        else research["next_holdings"]
+    )
+    hits = overlaps(funds)
+    visible = sum(Decimal(h["weight_pct"]) for h in holdings)
+    active = sum(Decimal(h["weight_pct"]) for h in holdings if h["group"] == "主动混合")
+    lines = [
+        "与上次相比",
+        *(changes or ["同口径数据及研究判断无新增变化。"]),
+        f"申请周 {week[0]} 至 {week[1]}。预算 {totals['budget']} 元, "
+        f"已申请 {totals['applied']} 元, "
+        f"其中平台已确认 {totals['confirmed']} 元, 尚未生产入账 {totals['unposted']} 元。"
+        f"保留 {totals['held']} 元, 还需投入 {totals['additional']} 元。",
+        f"留存分项 002340 手动 {records['held_cny']['002340_manual']} 元。"
+        f"纳指共用预算 {records['held_cny']['nasdaq_shared']} 元。"
+        f"本周结转 {records['carry_forward_cny']} 元。",
+        *[
+            c["instrument"] + " " + c["fact"] + " (" + c["source"] + ")"
+            for c in records["corrections"]
+        ],
+        f"持仓截图整理于 {snapshot['asof']}, 各持仓估值日未统一。可见产品 {visible}%, "
+        f"其中主动混合 {active}%, 其余 {money(100 - visible)}% 的构成未知。",
+        "研究资料整理日期 " + research["compiled_on"] + "。季报持仓属于历史披露截面。",
+        research["scope"],
+        research["geography"],
+    ]
+    for h in holdings:
+        code = h["code"]
+        f = funds[code]
+        lines.extend(
+            [
+                f"{code} {h['name']} | 截图 {h['value_cny']} 元 / {h['weight_pct']}% | {h['role']}",
+                f["action"],
+                f["evidence"],
+                f["cost"],
+                f["trigger"],
+                "季报截止 " + f["period"] + " " + " ".join(s["url"] for s in f["sources"]),
+            ]
+        )
+        if f.get("channel_source"):
+            lines.append("申购公告 " + f["channel_source"])
+    for hit in hits:
+        owners = hit["holders"]
+        detail = "、".join(f"{k} ({v['via']} {v['pct_nav']}%)" for k, v in owners.items())
+        lines.append(
+            f"{hit['period']} {next(iter(owners.values()))['name']} {hit['security']} {detail}"
+        )
+    lines += ["下一项核查 " + next_check, "个人整体收益、留存资金的相对效果均待同口径数据。"]
+    return {
+        "lines": lines,
+        "changes": changes,
+        "states": states,
+        "evidence_hash": evidence_hash,
+        "holdings": holdings,
+        "funds": funds,
+        "totals": totals,
+        "overlaps": hits,
+        "snapshot_at": snapshot["asof"],
+        "visible_pct": money(visible),
+        "active_product_pct": money(active),
+        "next_check": next_check,
+    }

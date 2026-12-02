@@ -1,0 +1,263 @@
+"""Read-only valuation of a receipt-backed purchase batch, independent of Core."""
+
+from __future__ import annotations
+
+import hashlib
+import html
+import json
+import re
+from datetime import date
+from decimal import ROUND_HALF_UP, Decimal
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from investor_core.research_brief import PublicResearch
+
+Json = dict[str, Any]
+ISSUERS = {
+    "022463": "https://www.fullgoal.com.cn/fundDetail/022463/index.html",
+    "000032": "https://www.efunds.com.cn/fund/000032.shtml",
+}
+
+
+def load(path: Path) -> Json:
+    return json.loads(path.read_text(encoding="utf-8-sig"))  # type: ignore[no-any-return]
+
+
+def money(value: Decimal | int) -> str:
+    return str(Decimal(value).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+
+def collect(code: str, start: date, end: date) -> Json:
+    research = PublicResearch()
+    url = ISSUERS.get(code)
+    if url:
+        try:
+            raw, source = research.download(url)
+            for table in re.findall(r"<table\b[^>]*>(.*?)</table>", raw, re.S | re.I):
+                rows = [
+                    [
+                        html.unescape(re.sub("<[^>]+>", "", cell)).strip()
+                        for cell in re.findall(r"<t[dh]\b[^>]*>(.*?)</t[dh]>", tr, re.S | re.I)
+                    ]
+                    for tr in re.findall(r"<tr\b[^>]*>(.*?)</tr>", table, re.S | re.I)
+                ]
+                if not rows or len(rows[0]) < 2 or "单位净值" not in rows[0][1]:
+                    continue
+                points = [
+                    {"date": r[0], "nav": r[1]}
+                    for r in rows[1:]
+                    if len(r) >= 2 and start.isoformat() <= r[0] <= end.isoformat()
+                ]
+                if points:
+                    return {"code": code, "source": source, "observations": points}
+        except (httpx.HTTPError, ValueError, OSError):
+            pass
+    result = research.fund(code, start, end)
+    if result.get("sources"):
+        result["source"] = result["sources"][0]
+    return result
+
+
+def unique(rows: list[Json], key: str) -> list[Json]:
+    result: dict[str, Json] = {}
+    for row in rows:
+        identity = row[key]
+        if not identity or (identity in result and row != result[identity]):
+            raise ValueError(f"Missing or conflicting {key}")
+        result[identity] = row
+    return list(result.values())
+
+
+def position(order: Json, day: str, nav: Decimal, events: list[Json]) -> Json:
+    shares = Decimal(order["confirmed_shares"])
+    cash = Decimal(0)
+    for event in events:
+        if event.get("verified") is not True or not event.get("source"):
+            continue
+        if event["order_reference"] != order["external_order_number"]:
+            continue
+        event_day = date.fromisoformat(event["date"]).isoformat()
+        if event_day < order["nav_date"]:
+            raise ValueError("Event predates purchase")
+        if event_day > day:
+            continue
+        amount = Decimal(str(event["net_cash"]))
+        units = Decimal(str(event["shares"]))
+        if not all(v.is_finite() and v >= 0 for v in (amount, units)):
+            raise ValueError("Invalid batch event")
+        if event["kind"] == "redemption" and 0 < units <= shares:
+            shares -= units
+        elif event["kind"] == "reinvested_dividend" and units > 0 and amount == 0:
+            shares += units
+        elif event["kind"] != "cash_dividend" or units != 0:
+            raise ValueError("Invalid event kind or quantity")
+        cash += amount
+    cost = Decimal(str(order["requested_cny"]))
+    value = Decimal(money(shares * nav))
+    pnl = value + cash - cost
+    return {
+        "code": order["code"],
+        "day": day,
+        "nav": str(nav),
+        "shares": str(shares),
+        "gross_cost": money(cost),
+        "fee": money(Decimal(order["fee_cny"])),
+        "market_value": money(value),
+        "net_cash": money(cash),
+        "pnl": money(pnl),
+        "return_pct": money(pnl / cost * 100),
+    }
+
+
+def batch(orders: list[Json], quotes: dict[str, Json], events: list[Json], end: date) -> Json:
+    orders = unique(orders, "external_order_number")
+    events = sorted(unique(events, "event_id"), key=lambda e: e["date"])
+    series: list[dict[str, Decimal]] = []
+    latest = []
+    for order in orders:
+        code = order["code"]
+        gross = Decimal(str(order["requested_cny"]))
+        fee = Decimal(order["fee_cny"])
+        if (
+            order["platform_status"] != "买入成功"
+            or gross <= 0
+            or fee < 0
+            or Decimal(order["confirmed_amount_cny"]) + fee != gross
+            or Decimal(order["confirmed_shares"]) <= 0
+        ):
+            raise ValueError("Invalid confirmed purchase")
+        start = date.fromisoformat(order["nav_date"])
+        source = quotes.get(code, {})
+        if source.get("code", code) != code:
+            raise ValueError("Quote identity mismatch")
+        points: dict[str, Decimal] = {}
+        for point in source.get("observations", []):
+            day = date.fromisoformat(point["date"])
+            nav = Decimal(point["nav"])
+            if not nav.is_finite() or nav <= 0:
+                raise ValueError("Invalid unit NAV")
+            if day == start and nav != Decimal(order["nav"]):
+                raise ValueError("Published purchase-day NAV disagrees with matched receipt")
+            if start <= day <= end and points.setdefault(day.isoformat(), nav) != nav:
+                raise ValueError("Conflicting NAV")
+        series.append(points)
+        latest.append(position(order, max(points), points[max(points)], events) if points else None)
+    common = set.intersection(*(set(p) for p in series)) if series else set()
+    total = None
+    if common:
+        common_day = max(common)
+        legs = [
+            position(o, common_day, p[common_day], events)
+            for o, p in zip(orders, series, strict=True)
+        ]
+        total = {
+            k: money(sum((Decimal(leg[k]) for leg in legs), Decimal(0)))
+            for k in ("gross_cost", "fee", "market_value", "net_cash", "pnl")
+        }
+        total.update(
+            day=common_day,
+            return_pct=money(Decimal(total["pnl"]) / Decimal(total["gross_cost"]) * 100),
+        )
+    return {"latest": latest, "common": total, "end": end.isoformat()}
+
+
+def run(
+    path: Path, end: date, replay: Path | None, only_batch: bool, previous: Path | None = None
+) -> Json:
+    packet = load(path)
+    records = load(path.parent / packet["orders"])
+    refs = set(packet["order_refs"])
+    orders = unique(
+        [o for o in records["orders"] if o.get("external_order_number") in refs],
+        "external_order_number",
+    )
+    if len(orders) != len(refs):
+        raise ValueError("Selected purchase missing")
+    if not orders:
+        raise ValueError("Empty order selection")
+    for order in orders:
+        evidence = records["evidence"]["final_receipts"][order["code"]]
+        receipt = (path.parent / packet["orders"]).parent / order["confirmation_evidence"]
+        if hashlib.sha256(receipt.read_bytes()).hexdigest() != evidence["sha256"]:
+            raise ValueError("Receipt checksum mismatch")
+        nav_source = order["nav_date_source"]
+        saved = (path.parent / packet["orders"]).parent / nav_source["evidence"]
+        matched = load(saved)
+        if (
+            hashlib.sha256(saved.read_bytes()).hexdigest() != nav_source["sha256"]
+            or matched["fund_code"] != order["code"]
+            or matched["source_url"] != nav_source["url"]
+            or matched["row"][0] != order["nav_date"]
+            or Decimal(matched["row"][1]) != Decimal(order["nav"])
+            or matched["query_time"][:10] != nav_source["queried_on"]
+        ):
+            raise ValueError("Execution NAV source mismatch")
+    start = min(date.fromisoformat(o["nav_date"]) for o in orders)
+    quotes = (
+        load(replay)["quotes"]
+        if replay
+        else {code: collect(code, start, end) for code in dict.fromkeys(o["code"] for o in orders)}
+    )
+    result = batch(orders, quotes, packet["events"], end)
+    lines = ["本次买入批次 (人民币), 查询截止 " + end.isoformat()]
+    for order, row in zip(orders, result["latest"], strict=True):
+        code = order["code"]
+        if row:
+            lines.append(
+                f"{code} {row['day']} 净值 {row['nav']}, {row['shares']} 份, "
+                f"市值 {row['market_value']}, 含费成本 {row['gross_cost']}, "
+                f"其中费用 {row['fee']}, 批次损益 {row['pnl']}。"
+            )
+        else:
+            lines.append(
+                f"{code} 缺可用估值。含费成本 {order['requested_cny']} 元、"
+                f"其中费用 {order['fee_cny']} 元。"
+            )
+        source = quotes.get(code, {}).get("source") or {}
+        lines.append(
+            "净值来源 "
+            + str(source.get("url", "未取得"))
+            + " "
+            + str(source.get("retrieved_at", ""))
+        )
+        lines.append(
+            f"申请 {order['submitted_at'][:10]}, {order['nav_date_basis']} {order['nav_date']}, "
+            f"平台确认 {order['confirmed_on']}。{order['nav_date_note']}"
+        )
+        lines.append(
+            f"净值日匹配依据 {order['nav_date_source']['url']} "
+            f"查询 {order['nav_date_source']['queried_on']}。{order['posted_status']}。"
+        )
+    t = result["common"]
+    if t:
+        lines.append(
+            f"共同日 {t['day']}, 市值 {t['market_value']}, 已核归属净现金 {t['net_cash']}, "
+            f"含费成本 {t['gross_cost']} (费用 {t['fee']}), 损益 {t['pnl']} ({t['return_pct']}%)。"
+        )
+        if t["day"] <= max(o["nav_date"] for o in orders):
+            lines.append("当前共同估值仅到买入基准日, 尚无其后的共同端点。")
+    else:
+        lines.append("共同端点缺失, 合计市值和损益待核。")
+    lines.append("仅计入可核实归属本批的分红、再投资和赎回。平台确认状态及生产账本均只读。")
+    lines.append(
+        "按公布份额乘单位净值逐只四舍五入到分。与回执确认净额可有分位尾差。"
+        "单一公开净值来源 WARNING。"
+    )
+    lines.append("未取得归属本批的完整现金流时, 损益仅覆盖已核实项目。")
+    result["quotes"] = quotes
+    if not only_batch:
+        from investor_core.personal_diagnosis import diagnose
+
+        baseline = previous
+        if baseline is None and packet.get("previous_brief"):
+            baseline = path.parent / packet["previous_brief"]
+        detail = diagnose(
+            path.parent, packet, records, end, result, load(baseline) if baseline else None
+        )
+        lines.extend(detail["lines"])
+        result["diagnosis"] = detail
+    result["display_text"] = "\n".join(lines)
+    return result

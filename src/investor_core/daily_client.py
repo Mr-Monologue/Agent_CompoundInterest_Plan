@@ -549,6 +549,10 @@ def main() -> None:
     parser.add_argument("--json", action="store_true", help="Agent internal structured output")
     sub = parser.add_subparsers(dest="command", required=True)
     brief = sub.add_parser("research-brief", help="Fetch public prices and build a research brief")
+    brief.add_argument("--personal", type=Path, help="Read a private evidence packet without Core")
+    brief.add_argument("--previous", type=Path, help="Compare with a saved personal brief")
+    brief.add_argument("--batch-only", action="store_true")
+    brief.add_argument("--quotes", type=Path, help="Replay quotes from a captured personal brief")
     brief.add_argument("--start", type=date.fromisoformat)
     brief.add_argument("--end", type=date.fromisoformat,
                        default=datetime.now(ZoneInfo("Asia/Shanghai")).date())
@@ -633,6 +637,18 @@ def main() -> None:
     flow.add_argument("--parent", default="")
     args = parser.parse_args()
     result: Any
+    if args.command == "research-brief" and args.personal:
+        from investor_core.personal_brief import run
+
+        try:
+            result = run(args.personal, args.end, args.quotes, args.batch_only, args.previous)
+        except (OSError, ValueError, KeyError, ArithmeticError, TypeError) as exc:
+            parser.exit(2, f"Invalid personal evidence: {exc}\n")
+        print(
+            json.dumps(result, ensure_ascii=False, indent=2)
+            if args.json else result["display_text"]
+        )
+        return
     if args.command == "research-brief":
         from investor_core.research_brief import PublicResearch, default_start, render
 
