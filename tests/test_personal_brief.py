@@ -1,11 +1,14 @@
 import hashlib
 import json
 from copy import deepcopy
-from datetime import date
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 
-from investor_core.personal_brief import batch, compare_valuation
+from investor_core.personal_advice import record_advice
+from investor_core.personal_brief import batch, compare_valuation, daily_summary
 from investor_core.personal_diagnosis import decision_review, overlaps
 
 
@@ -21,6 +24,95 @@ def purchase(code, ref):
         "nav": "1",
         "nav_date": "2025-01-02",
     }
+
+
+def test_daily_summary_uses_current_week_only_and_keeps_partial_nav():
+    summary = {
+        "common": {"day": "2025-01-02", "market_value": "12", "gross_cost": "10", "pnl": "2"},
+        "latest": [{"code": "A", "nav": "1.50", "day": "2025-01-03"}],
+        "quotes": {},
+        "end": "2025-01-03",
+        "valuation_comparison": {"note": "same endpoint"},
+        "diagnosis": {
+            "changes": [],
+            "judgement": "prior judgement",
+            "totals": {
+                "week": ["2024-12-30", "2025-01-05"],
+                "additional": "0.00",
+                "applied": "10",
+                "confirmed": "10",
+                "held": "2",
+            },
+        },
+    }
+    text = daily_summary(summary, {})
+    assert text.index("累计损益") < text.index("prior judgement") < text.index("无需追加")
+    assert "2025-01-03" in text
+    later = daily_summary(dict(summary, end="2025-01-06"), {})
+    assert "核对新一周订单" in later and "无需追加" not in later
+
+
+def test_prospective_archive_and_channel_limits(tmp_path, monkeypatch, capsys):
+    from investor_core.daily_client import main
+
+    now = datetime.now(ZoneInfo("Asia/Shanghai"))
+    monday = now.date() - timedelta(days=now.weekday())
+    week = [monday.isoformat(), (monday + timedelta(days=6)).isoformat()]
+    observed = {"source": "sandbox quote", "checked_at": now.isoformat()}
+    packet, draft = tmp_path / "packet.json", tmp_path / "decision.json"
+    packet.write_text("{}")
+    terms = {
+        "week": week,
+        "budget_cny": 100,
+        "comparison_cny": 9,
+        "preferred": "cash",
+        "reason": "current evidence",
+        "tradeoff": "missed upside",
+        "reconsider_if": "buyable",
+        "orders": dict(observed, week=week, occupied_cny=20, remaining_nasdaq_cny=6),
+        "channels": {"016452": dict(observed, available_cny=4, min_cny=1, fee_basis=None)},
+        "research": dict(observed, finding="a dated disclosure"),
+        "candidates": {"cash": {"cash": 9}, "other": {"016452": 7, "cash": 2}},
+        "review_on": week[1],
+        "entry_rule": "first eligible NAV for today's application",
+        "cash_rule": "nominal cash for both hypothetical alternatives",
+    }
+    draft.write_text(json.dumps(terms))
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "investor-assistant",
+            "--json",
+            "research-brief",
+            "--personal",
+            str(packet),
+            "--record-advice",
+            str(draft),
+        ],
+    )
+    main()
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["comparison_start"] == receipt["issued_at"]
+    assert receipt["candidate_limits"]["cash"] == []
+    assert len(receipt["candidate_limits"]["other"]) == 3
+    assert record_advice(packet, draft) == receipt
+    terms["channels"]["016452"].update(available_cny=9, fee_basis="0.1%", fee_source="quote")
+    terms["orders"]["remaining_nasdaq_cny"] = 9
+    draft.write_text(json.dumps(terms))
+    updated = record_advice(packet, draft)
+    assert updated["record"] != receipt["record"] and not updated["candidate_limits"]["other"]
+    assert json.loads(Path(receipt["record"]).read_text("utf-8"))["terms"] == receipt["terms"]
+    terms["candidates"]["other"]["cash"] = 0
+    draft.write_text(json.dumps(terms))
+    with pytest.raises(ValueError, match="same principal"):
+        record_advice(packet, draft)
+    terms["week"] = [
+        (monday - timedelta(days=7)).isoformat(),
+        (monday - timedelta(days=1)).isoformat(),
+    ]
+    draft.write_text(json.dumps(terms))
+    with pytest.raises(ValueError, match="past or invalid week"):
+        record_advice(packet, draft)
 
 
 def series(**values):

@@ -202,6 +202,38 @@ def compare_valuation(current: Json, previous: Json, same_batch: bool) -> Json:
     return comparison
 
 
+def daily_summary(result: Json, previous: Json) -> str:
+    detail, total = result["diagnosis"], result["common"]
+    delta = result["valuation_comparison"]
+    lines = []
+    if total:
+        lines.append(
+            f"截至共同净值日 {total['day']}, 本批市值 {total['market_value']} 元, "
+            f"含费成本 {total['gross_cost']} 元, 累计损益 {total['pnl']} 元。{delta['note']}"
+        )
+    else:
+        lines.append("两笔买入缺少共同净值日, 合计损益待核。")
+    old = {p["code"]: p for p in previous.get("latest", []) if p}
+    for point in result["latest"]:
+        if point and (not total or point["day"] > total["day"]) and old.get(point["code"]) != point:
+            lines.append(f"{point['code']} 单只最新净值 {point['nav']} ({point['day']})。")
+    if any(q.get("attempt_error") for q in result["quotes"].values()):
+        lines.append("部分净值沿用此前成功采集的数据。")
+    lines.extend(detail["changes"])
+    lines.append(detail["judgement"])
+    totals = detail["totals"]
+    if totals["week"][0] <= result["end"] <= totals["week"][1]:
+        lines.append(
+            f"本周已申请 {totals['applied']} 元, 其中已确认 {totals['confirmed']} 元, "
+            f"保留 {totals['held']} 元, 还需投入 {totals['additional']} 元。"
+        )
+        if Decimal(totals["additional"]) == 0:
+            lines[-1] += "本周无需追加。"
+    else:
+        lines.append("当前证据覆盖的申请周已结束。决策前核对新一周订单、渠道和研究依据。")
+    return "\n".join(lines)
+
+
 def run(
     path: Path, end: date, replay: Path | None, only_batch: bool, previous: Path | None = None
 ) -> Json:
@@ -325,4 +357,7 @@ def run(
             lines.extend(detail["lines"])
         result["diagnosis"] = detail
     result["display_text"] = "\n".join(lines)
+    if not only_batch:
+        result["full_text"] = result["display_text"]
+        result["display_text"] = daily_summary(result, prior)
     return result
