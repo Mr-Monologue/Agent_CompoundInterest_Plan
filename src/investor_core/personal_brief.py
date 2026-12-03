@@ -234,6 +234,26 @@ def daily_summary(result: Json, previous: Json) -> str:
     return "\n".join(lines)
 
 
+def verify_receipt(order: Json, records: Json, directory: Path) -> None:
+    receipts = records["evidence"]["final_receipts"]
+    evidence = receipts.get(order["external_order_number"]) or receipts[order["code"]]
+    receipt = directory / order["confirmation_evidence"]
+    if hashlib.sha256(receipt.read_bytes()).hexdigest() != evidence["sha256"]:
+        raise ValueError("Receipt checksum mismatch")
+    nav_source = order["nav_date_source"]
+    saved = directory / nav_source["evidence"]
+    matched = load(saved)
+    if (
+        hashlib.sha256(saved.read_bytes()).hexdigest() != nav_source["sha256"]
+        or matched["fund_code"] != order["code"]
+        or matched["source_url"] != nav_source["url"]
+        or matched["row"][0] != order["nav_date"]
+        or Decimal(matched["row"][1]) != Decimal(order["nav"])
+        or matched["query_time"][:10] != nav_source["queried_on"]
+    ):
+        raise ValueError("Execution NAV source mismatch")
+
+
 def run(
     path: Path, end: date, replay: Path | None, only_batch: bool, previous: Path | None = None
 ) -> Json:
@@ -249,22 +269,7 @@ def run(
     if not orders:
         raise ValueError("Empty order selection")
     for order in orders:
-        evidence = records["evidence"]["final_receipts"][order["code"]]
-        receipt = (path.parent / packet["orders"]).parent / order["confirmation_evidence"]
-        if hashlib.sha256(receipt.read_bytes()).hexdigest() != evidence["sha256"]:
-            raise ValueError("Receipt checksum mismatch")
-        nav_source = order["nav_date_source"]
-        saved = (path.parent / packet["orders"]).parent / nav_source["evidence"]
-        matched = load(saved)
-        if (
-            hashlib.sha256(saved.read_bytes()).hexdigest() != nav_source["sha256"]
-            or matched["fund_code"] != order["code"]
-            or matched["source_url"] != nav_source["url"]
-            or matched["row"][0] != order["nav_date"]
-            or Decimal(matched["row"][1]) != Decimal(order["nav"])
-            or matched["query_time"][:10] != nav_source["queried_on"]
-        ):
-            raise ValueError("Execution NAV source mismatch")
+        verify_receipt(order, records, (path.parent / packet["orders"]).parent)
     start = min(date.fromisoformat(o["nav_date"]) for o in orders)
     baseline = previous
     if baseline is None and packet.get("previous_brief"):
@@ -358,6 +363,23 @@ def run(
         result["diagnosis"] = detail
     result["display_text"] = "\n".join(lines)
     if not only_batch:
+        from investor_core.personal_execution import review_state, review_text, reviews
+
+        tracked = reviews(path, packet, quotes, end)
+        result["advice_execution"] = tracked
         result["full_text"] = result["display_text"]
         result["display_text"] = daily_summary(result, prior)
+        if tracked:
+            result["full_text"] += "\n\n建议执行与对照复盘\n" + "\n".join(
+                review_text(row, details=True) for row in tracked
+            )
+            previous_reviews = {
+                r["version"]: review_state(r) for r in prior.get("advice_execution", [])
+            }
+            changes = [
+                review_text(row)
+                for row in tracked
+                if previous_reviews.get(row["version"]) != review_state(row)
+            ]
+            result["display_text"] += "\n" + ("\n".join(changes) or "建议执行及可比结果均无变化。")
     return result

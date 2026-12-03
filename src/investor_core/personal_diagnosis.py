@@ -282,7 +282,7 @@ def diagnose(
         lines.append(
             f"{hit['period']} {next(iter(owners.values()))['name']} {hit['security']} {detail}"
         )
-    lines.append("个人整体收益、留存资金的相对效果均待同口径数据。")
+    lines.append("个人整体收益待同口径账户数据。")
     return {
         "decision_review": review,
         "preview": comparison,

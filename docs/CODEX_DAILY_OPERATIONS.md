@@ -263,3 +263,48 @@ Codex 先在私人目录整理当次取证，再运行
 记录实际结果。在同一复盘的“假设对照”项使用保存的候选方案、时点和费用口径；
 两案差额与实际相对首选方案的差额分别列示。原建议仍保存当时版本。
 本约定从下一次建议生效，11 月 30 日申请周继续沿用其历史证据和缺项。
+
+#### 建议执行跟踪与对照复盘
+
+用户问“这次建议执行得怎样”时，Codex 从项目运行
+`investor-assistant research-brief --personal`。用 `--details` 查金额差的依据和缺项。
+普通查询只读。有新建议、用户明确表态或原订单证据时，才在私人目录保存相应事实。
+
+1. 发出正式建议时运行上节的 `--record-advice`，保存返回的 `version`。
+   新条件产生新版本，回读时可查看同周前一版本及发出时间。每次决定绑定当时选定的版本。
+   填写可复算的 `valuation_rules`，将统一估值日 `valuation_on` 固定在复核日或之前的
+   共同估值日。现金按名义金额比较时填 `cash_basis=nominal`；当时条款支持份额按两位
+   四舍五入时填 `share_rounding=half_up_2dp`。采用现金分红对照时填 `distributions=cash`。
+   每只候选基金在 `entries[代码]` 写定含时区且尚未经过的申请时刻 `apply_at`、归属净值日 `nav_date`，
+   以及按含费付款金额索引的确切费用，例如 `"fees_by_gross_cny": {"60.00": "0.60"}`。
+   费用和舍入依据沿用渠道凭据。申请日与取证日不同时，只有来源明确覆盖该申请日才填
+   渠道的 `valid_on`。缺少可买金额、适用费用或日期的候选保留条件，原版本的未知项留空。
+2. 用户表态后，Codex 在私人文件填 `kind=decision`、原 `version`、带时区的
+   `observed_at`、`source`、用户原意 `statement`。采用具名候选填 `choice=candidate`
+   及 `candidate`，调整安排填 `modified`，放弃填 `declined`。运行
+   `investor-assistant --json research-brief --personal --track-advice <私人证据文件>`。
+   结果中的 `id` 用于关联订单。用户在交易后才说明选择时，保存说明的实际时间，
+   填 `timing=reported_after_order`，标为事后说明。只关联原建议发出后的申请。
+   新的明确表态另存，历史决定保留。
+3. 核到实际申请后，用同一个命令登记 `kind=order_link`、原 `version`、决定的
+   `decision` 标识、完整平台单号 `order_ref`、既有订单文件 `orders_file`（相对私人包），
+   及关联依据 `source`、核对时间 `observed_at`。平台单号待补时保留待核。
+   回执到达只更新原订单证据。查询复核原申请身份、金额、回执哈希和官网匹配净值依据。
+   同一申请的确认、退款及重复材料均沿原关联回读。多张回执涉及同一基金时，在既有
+   `evidence.final_receipts` 中用完整订单号区分。
+4. 到约定端点后，Codex 在私人包的 `advice_outcomes[version]` 指向当次证据文件，
+   文件写明 `version`、`observed_on`。复用已保存的 `quotes`（每只记录代码、来源、
+   含日期的单位净值），只补缺失代码。各基金的 `fund_actions[代码]` 写明已查范围
+   `from/through`、`source` 及 `events`；空列表须有完整期间核查依据。已核现金分红
+   记录 `event_id/kind/record_on/paid_on/net_cny_per_share/source`。无法解释的除权、
+   再投资或未到账分红使对应假设结果待核。
+5. 同一证据文件的 `actual` 填共同估值日 `through`、相应本金的完整订单号清单
+   `order_refs` 与 `source`、截至该日实际现金收益 `cash_income_cny/cash_source`，
+   以及核对归属分红和赎回的 `events_source`。实际现金流沿用批次的 `events` 格式；
+   有效退款可用 `actual.returned_orders[完整单号]` 记录来源、结清日 `on` 与
+   净支出 `net_spent_cny`。仅核实结清为零的撤单或退款按全额留存计算。
+   按日期另存结果和凭据，保留之前的文件供复查。
+
+简报分别列出实际含现金期末金额、首选假设金额、其余事前候选金额，以及
+“实际减首选”和“首选减各候选”的人民币差额。只计算有可比证据的项目。个人全账户
+收益、建议的长期有效性和生产入账状态分别核对。

@@ -36,12 +36,47 @@ def _observed(row: Json, now: datetime) -> date:
     return stamp.astimezone(now.tzinfo).date()
 
 
+def version_key(terms: Json) -> str:
+    return hashlib.sha256(json.dumps(terms, sort_keys=True).encode()).hexdigest()[:24]
+
+
+def save_once(dest: Path, result: Json) -> Json:
+    """Publish one complete private record. A retry reads the winning record."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=dest.parent, delete=False) as tmp:
+        temp = Path(tmp.name)
+    try:
+        temp.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+        with suppress(FileExistsError):
+            if os.name == "nt":
+                temp.rename(dest)
+            else:
+                os.link(temp, dest)
+    finally:
+        temp.unlink(missing_ok=True)
+    return load(dest)
+
+
+def _receipt(dest: Path, terms: Json, saved: Json) -> Json:
+    if saved["terms"] != terms:
+        raise ValueError("Saved recommendation conflicts with this evidence")
+    lines = ["已保存事前建议和共同比较起点 " + saved["issued_at"]]
+    for name, gaps in saved["candidate_limits"].items():
+        lines.append(name + " / " + ("、".join(gaps) if gaps else "按已核条件可作对照"))
+    return {**saved, "version": dest.stem, "record": str(dest), "display_text": "\n".join(lines)}
+
+
 def record_advice(packet: Path, proposal: Path) -> Json:
     if not packet.is_file():
         raise ValueError("Missing private personal packet")
     terms = load(proposal)
     now = datetime.now(ZoneInfo("Asia/Shanghai"))
     start, end = map(date.fromisoformat, terms["week"])
+    key = version_key(terms)
+    folder = packet.resolve().parent / "advice-history" / start.isoformat()
+    dest = folder / (key + ".json")
+    if dest.is_file():
+        return _receipt(dest, terms, load(dest))
     if start.weekday() != 0 or end != start + timedelta(days=6) or end < now.date():
         raise ValueError("Cannot issue a new recommendation for a past or invalid week")
     _required(terms, "preferred", "reason", "tradeoff", "reconsider_if", "entry_rule", "cash_rule")
@@ -108,13 +143,37 @@ def record_advice(packet: Path, proposal: Path) -> Json:
             if stale or not channel["fee_basis"]:
                 gaps.append(code + " 当次费用待核")
         limitations[name] = gaps
-    # A retry with the same evidence and terms reads the first issue timestamp.
-    digest = hashlib.sha256(json.dumps(terms, sort_keys=True).encode()).hexdigest()
-    folder = packet.resolve().parent / "advice-history" / start.isoformat()
-    folder.mkdir(parents=True, exist_ok=True)
-    dest = folder / (digest[:24] + ".json")
+    # Machine-readable terms must be fixed before entry, never supplied by the review.
+    rules = terms.get("valuation_rules")
+    if rules is not None:
+        valuation_day = date.fromisoformat(rules["valuation_on"])
+        if not max(now.date(), start) <= valuation_day <= review_on:
+            raise ValueError("Valuation day outside the agreed comparison window")
+        if rules["cash_basis"] != "nominal" or rules["share_rounding"] != "half_up_2dp":
+            raise ValueError("Unsupported cash or share rounding convention")
+        for code, leg in rules["entries"].items():
+            entry_day = date.fromisoformat(leg["nav_date"])
+            apply_at = datetime.fromisoformat(leg["apply_at"])
+            if apply_at.utcoffset() is None or apply_at < now:
+                raise ValueError("Comparison application time must be prospective and zoned")
+            apply_day = apply_at.astimezone(now.tzinfo).date()
+            if (
+                code not in channels
+                or not max(start, now.date()) <= apply_day <= end
+                or not apply_day <= entry_day <= valuation_day
+            ):
+                raise ValueError("Invalid pre-agreed entry NAV date or channel")
+            for gross, fee in leg["fees_by_gross_cny"].items():
+                if gross != f"{_amount(gross):.2f}" or _amount(fee) >= _amount(gross):
+                    raise ValueError("Invalid gross-to-fee quote")
     stamp = now.isoformat()
+    previous = max(
+        ((load(p)["issued_at"], p.stem) for p in folder.glob("*.json") if p != dest),
+        default=None,
+    )
     result = {
+        "version": key,
+        "previous_version": previous[1] if previous else None,
         "issued_at": stamp,
         "comparison_start": stamp,
         "terms": terms,
@@ -122,22 +181,4 @@ def record_advice(packet: Path, proposal: Path) -> Json:
         "endpoint_rule": "采用各案约定建仓后且不晚于复核日的最后共同净值日。"
         "等待迟到净值, 缺端点则待核。纳入留存现金、已核分红和约定的费用。",
     }
-    # Publish a complete file exclusively, including when two queries race.
-    with NamedTemporaryFile(dir=folder, delete=False) as tmp:
-        temp = Path(tmp.name)
-    try:
-        temp.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
-        with suppress(FileExistsError):
-            if os.name == "nt":
-                temp.rename(dest)  # On Windows rename refuses to overwrite.
-            else:
-                os.link(temp, dest)
-    finally:
-        temp.unlink(missing_ok=True)
-    saved = load(dest)
-    if saved["terms"] != terms:
-        raise ValueError("Saved recommendation conflicts with this evidence")
-    lines = ["已保存事前建议和共同比较起点 " + saved["issued_at"]]
-    for name, gaps in saved["candidate_limits"].items():
-        lines.append(name + " / " + ("、".join(gaps) if gaps else "按已核条件可作对照"))
-    return {**saved, "record": str(dest), "display_text": "\n".join(lines)}
+    return _receipt(dest, terms, save_once(dest, result))

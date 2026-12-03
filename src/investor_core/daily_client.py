@@ -576,8 +576,11 @@ def main() -> None:
     brief.add_argument("--previous", type=Path, help="Compare with a saved personal brief")
     brief.add_argument("--batch-only", action="store_true")
     brief.add_argument("--details", action="store_true", help="Show the full personal brief")
-    brief.add_argument("--record-advice", type=Path, metavar="DECISION",
+    recording = brief.add_mutually_exclusive_group()
+    recording.add_argument("--record-advice", type=Path, metavar="PROPOSAL",
                        help="Save a prospective personal recommendation and its alternatives")
+    recording.add_argument("--track-advice", type=Path, metavar="EVIDENCE",
+                           help="Link a sourced user decision or original external order to advice")
     brief.add_argument("--quotes", type=Path, help="Replay quotes from a captured personal brief")
     brief.add_argument("--start", type=date.fromisoformat)
     brief.add_argument("--end", type=date.fromisoformat,
@@ -668,12 +671,14 @@ def main() -> None:
 
         try:
             packet = personal_packet_path(args.personal)
-            if args.record_advice:
+            if args.record_advice or args.track_advice:
                 from investor_core.personal_advice import record_advice
+                from investor_core.personal_execution import track_advice
 
                 if args.quotes or args.previous or args.batch_only or args.details:
-                    parser.error("--record-advice requires a new decision, separately from a query")
-                result = record_advice(packet, args.record_advice)
+                    parser.error("Archive evidence separately from a query")
+                result = (record_advice(packet, args.record_advice) if args.record_advice
+                          else track_advice(packet, args.track_advice))
             else:
                 result = run(packet, args.end, args.quotes, args.batch_only, args.previous)
                 if args.details and not args.batch_only:
@@ -685,8 +690,10 @@ def main() -> None:
             if args.json else result["display_text"]
         )
         return
-    if args.command == "research-brief" and (args.details or args.record_advice):
-        parser.error("--details and --record-advice require --personal")
+    if args.command == "research-brief" and any(
+        (args.details, args.record_advice, args.track_advice)
+    ):
+        parser.error("Personal advice options require --personal")
     if args.command == "research-brief":
         from investor_core.research_brief import PublicResearch, default_start, render
 
