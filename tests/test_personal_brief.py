@@ -5,8 +5,8 @@ from datetime import date
 
 import pytest
 
-from investor_core.personal_brief import batch
-from investor_core.personal_diagnosis import overlaps
+from investor_core.personal_brief import batch, compare_valuation
+from investor_core.personal_diagnosis import decision_review, overlaps
 
 
 def purchase(code, ref):
@@ -89,6 +89,68 @@ def test_attributable_cash_and_units_count_once():
         batch([order], quotes, [*events, dict(dividend, net_cash="0.80")], date(2025, 1, 4))
     with pytest.raises(ValueError, match="quantity"):
         batch([order], quotes, [dict(sell, shares="12")], date(2025, 1, 4))
+
+
+def test_cumulative_change_and_purchase_fee_have_separate_bases():
+    earlier = {"common": {"day": "2025-01-02", "pnl": "-0.13", "fee": "0.14"}}
+    current = {"common": dict(earlier["common"], day="2025-01-03", pnl="0.00")}
+    delta = compare_valuation(current, earlier, True)
+    assert delta["pnl_change"] == "0.13" and delta["before_purchase_fee"] == "0.14"
+    repeat = compare_valuation(current, current, True)
+    assert repeat["pnl_change"] == "0.00" and "没有更新" in repeat["note"]
+    corrected = {"common": dict(current["common"], pnl="-0.01")}
+    assert "修订" in compare_valuation(corrected, current, True)["note"]
+    assert compare_valuation(earlier, current, True)["pnl_change"] is None
+    assert compare_valuation(current, earlier, False)["pnl_change"] is None
+    assert compare_valuation({"common": None}, earlier, True)["pnl_change"] is None
+
+
+def test_review_uses_original_advice_and_separates_channel_choice(tmp_path):
+    advice = tmp_path / "then.md"
+    advice.write_bytes(b"original reason. Original alternative. Available only conditionally.")
+    week = ["2025-05-05", "2025-05-11"]
+    snapshot = {"week": week, "asof": "2025-05-05"}
+    spec = {
+        "week": week,
+        "file": advice.name,
+        "sha256": hashlib.sha256(advice.read_bytes()).hexdigest(),
+        "recorded_on": "2025-05-07",
+        "excerpts": {
+            k: {
+                "reason": "original reason",
+                "alternative": alternative,
+                "comparison_limit": "No contemporaneous fee quote.",
+            }
+            for k, alternative in (
+                ("002340_manual", "Original alternative"),
+                ("nasdaq_shared", "Available only conditionally"),
+            )
+        },
+    }
+    records = {
+        "week": week,
+        "recorded_on": "2025-05-06",
+        "updated_on": "2025-05-07",
+        "held_cny": {"002340_manual": 4, "nasdaq_shared": 5},
+        "user_decision": {
+            "reason_002340": "adopted",
+            "reason_nasdaq": "declined",
+            "source": "dated statement",
+        },
+    }
+    order = dict(purchase("016452", "example"), platform_status="交易进行中")
+    first, second = decision_review(tmp_path, spec, snapshot, records, [order], date(2025, 5, 7))
+    assert first["decision"] == "adopted" and first["applied_cny"] == "0.00"
+    assert second["decision"] == "declined" and second["confirmed_cny"] == "0.00"
+    assert second["applied_cny"] == "10.00" and second["relative_pnl_cny"] is None
+    with pytest.raises(ValueError, match="period"):
+        decision_review(tmp_path, spec, snapshot, records, [], date(2025, 5, 6))
+    spec["excerpts"]["nasdaq_shared"]["reason"] = "selected afterwards"
+    with pytest.raises(ValueError, match="excerpt"):
+        decision_review(tmp_path, spec, snapshot, records, [], date(2025, 5, 7))
+    advice.write_bytes(b"later replacement")
+    with pytest.raises(ValueError, match="checksum"):
+        decision_review(tmp_path, spec, snapshot, records, [], date(2025, 5, 7))
 
 
 def test_conflicting_receipt_or_matching_nav_fails():

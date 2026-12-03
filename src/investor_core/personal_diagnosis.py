@@ -28,6 +28,67 @@ def overlaps(funds: dict[str, Json]) -> list[Json]:
     ]
 
 
+def decision_review(
+    root: Path, spec: Json, snapshot: Json, records: Json, orders: list[Json], end: date
+) -> list[Json]:
+    advice_path = root / spec["file"]
+    if hashlib.sha256(advice_path.read_bytes()).hexdigest() != spec["sha256"]:
+        raise ValueError("Original advice checksum mismatch")
+    advice = advice_path.read_text(encoding="utf-8-sig")
+    if (
+        spec["week"] != records["week"]
+        or spec["week"] != snapshot["week"]
+        or not (
+            snapshot["asof"][:10]
+            <= records["recorded_on"]
+            <= spec["recorded_on"]
+            <= end.isoformat()
+        )
+    ):
+        raise ValueError("Review evidence does not match the decision period")
+    decision = records["user_decision"]
+    review = []
+    for key, codes, decision_field, label in (
+        ("002340_manual", ("002340",), "reason_002340", "主动基金研究建议"),
+        ("nasdaq_shared", ("040046", "016452"), "reason_nasdaq", "纳指渠道执行选择"),
+    ):
+        terms = spec["excerpts"][key]
+        if not all(terms[k] and terms[k] in advice for k in ("reason", "alternative")):
+            raise ValueError("Review excerpt missing from original advice")
+        matching = [o for o in orders if o["code"] in codes]
+        applied = sum((Decimal(str(o["requested_cny"])) for o in matching), Decimal(0))
+        confirmed = sum(
+            (
+                Decimal(str(o["requested_cny"]))
+                for o in matching
+                if o["platform_status"] == "买入成功"
+            ),
+            Decimal(0),
+        )
+        review.append(
+            {
+                "bucket": key,
+                "kind": label,
+                "week": records["week"],
+                "asof": records["updated_on"],
+                "advice_at": snapshot["asof"],
+                "advice_file": spec["file"],
+                "sha256": spec["sha256"],
+                "reason": terms["reason"],
+                "alternative": terms["alternative"],
+                "decision": decision[decision_field],
+                "decision_source": decision["source"],
+                "review_recorded_on": spec["recorded_on"],
+                "held_cny": money(Decimal(str(records["held_cny"][key]))),
+                "applied_cny": money(applied),
+                "confirmed_cny": money(confirmed),
+                "relative_pnl_cny": None,
+                "comparison_limit": terms["comparison_limit"],
+            }
+        )
+    return review
+
+
 def diagnose(
     root: Path, packet: Json, records: Json, end: date, result: Json, previous: Json | None = None
 ) -> Json:
@@ -155,6 +216,13 @@ def diagnose(
     hits = overlaps(funds)
     visible = sum(Decimal(h["weight_pct"]) for h in holdings)
     active = sum(Decimal(h["weight_pct"]) for h in holdings if h["group"] == "主动混合")
+    review = []
+    if packet.get("advice_review"):
+        original = root / packet["snapshot"]
+        digest = records["evidence"]["historical_inputs"].get(original.name)
+        if hashlib.sha256(original.read_bytes()).hexdigest() != digest:
+            raise ValueError("Original decision snapshot checksum mismatch")
+        review = decision_review(root, packet["advice_review"], snapshot, records, order_rows, end)
     lines = [
         "与上次相比",
         *(changes or ["组合或执行依据未见新增变化。"]),
@@ -172,12 +240,27 @@ def diagnose(
             c["instrument"] + " " + c["fact"] + " (" + c["source"] + ")"
             for c in records["corrections"]
         ],
-        f"持仓截图整理于 {snapshot['asof']}, 各持仓估值日未统一。可见产品 {visible}%, "
-        f"其中主动混合 {active}%, 其余 {money(100 - visible)}% 的构成未知。",
+        f"持仓截图整理于 {snapshot['asof']}, 各持仓估值日未统一。以平台持仓页总额为分母, "
+        f"可见产品合计 {visible}%, 主动混合产品合计 {active}%, "
+        f"按页面舍入权重余下约 {money(100 - visible)}% 的构成未知。",
         "研究资料整理日期 " + research["compiled_on"] + "。季报持仓属于历史披露截面。",
         research["scope"],
         research["geography"],
     ]
+    if review:
+        lines.append("原申请周建议复盘")
+        for item in review:
+            lines.extend(
+                [
+                    f"{item['kind']}。事前依据 ({item['advice_at']}){item['reason']}",
+                    f"当时对照条件为{item['alternative']}",
+                    f"{item['decision']} ({item['decision_source']})。截至 {item['asof']}, "
+                    f"本周记录内申请 {item['applied_cny']} 元, "
+                    f"其中确认 {item['confirmed_cny']} 元, "
+                    f"保留 {item['held_cny']} 元。",
+                    item["comparison_limit"],
+                ]
+            )
     for h in holdings:
         code = h["code"]
         f = funds[code]
@@ -201,6 +284,7 @@ def diagnose(
         )
     lines.append("个人整体收益、留存资金的相对效果均待同口径数据。")
     return {
+        "decision_review": review,
         "preview": comparison,
         "judgement": judgement,
         "lines": lines,

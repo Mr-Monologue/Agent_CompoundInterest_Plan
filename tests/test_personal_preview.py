@@ -76,6 +76,8 @@ def test_lookthrough_components_and_budget(tmp_path):
     result = preview(tmp_path, spec, funds, snap, records, date(2025, 5, 6))
     hit = result["shared"]["X"]
     assert hit["cny"] == "21.00" and hit["snapshot_pct"] == "4.20"
+    assert result["denominators"] == {"visible_cny": "150.00", "page_weight_pct": "30.00"}
+    assert result["shared_totals"]["股票"]["visible_value_pct"] == "14.00"
     assert hit["funds"]["022463"]["cny"] == "16.00"
     assert result["coverage"]["022463"]["top_pct_product_nav"] == "15.00"
     assert result["issuer"]["同发行人"]["cny"] == "28.50"

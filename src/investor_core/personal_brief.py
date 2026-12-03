@@ -178,6 +178,30 @@ def batch(orders: list[Json], quotes: dict[str, Json], events: list[Json], end: 
     return {"latest": latest, "common": total, "end": end.isoformat()}
 
 
+def compare_valuation(current: Json, previous: Json, same_batch: bool) -> Json:
+    now, before = current.get("common"), previous.get("common")
+    comparison: Json = {"previous_day": None, "pnl_change": None, "before_purchase_fee": None}
+    if now:
+        comparison["before_purchase_fee"] = money(Decimal(now["pnl"]) + Decimal(now["fee"]))
+    if (
+        not (same_batch and now and before)
+        or before["day"] > now["day"]
+        or previous.get("end", "") > current.get("end", now["day"])
+    ):
+        comparison["note"] = "缺同一批次的可比前次共同端点, 较上次变化待核。"
+        return comparison
+    change = money(Decimal(now["pnl"]) - Decimal(before["pnl"]))
+    comparison.update(previous_day=before["day"], pnl_change=change)
+    if now["day"] == before["day"]:
+        note = "没有更新的共同净值日期。"
+        if now != before:
+            note += "同日估值或已核现金流有修订。"
+    else:
+        note = f"共同净值日期由 {before['day']} 更新至 {now['day']}。"
+    comparison["note"] = note + f"累计损益较上次变化 {change} 元。"
+    return comparison
+
+
 def run(
     path: Path, end: date, replay: Path | None, only_batch: bool, previous: Path | None = None
 ) -> Json:
@@ -213,7 +237,9 @@ def run(
     baseline = previous
     if baseline is None and packet.get("previous_brief"):
         baseline = path.parent / packet["previous_brief"]
-    prior = load(baseline) if baseline and not (replay and only_batch) else {}
+    prior = (
+        load(baseline) if baseline and (baseline.is_file() or not (replay and only_batch)) else {}
+    )
     quotes = (
         load(replay)["quotes"]
         if replay
@@ -223,6 +249,20 @@ def run(
         }
     )
     result = batch(orders, quotes, packet["events"], end)
+    batch_id = hashlib.sha256(json.dumps(sorted(refs)).encode()).hexdigest()
+    result["batch_id"] = batch_id
+    prior_id = prior.get("batch_id")
+    legacy = packet.get("legacy_batch_baseline")
+    if (
+        prior
+        and not prior_id
+        and legacy
+        and baseline
+        and hashlib.sha256(baseline.read_bytes()).hexdigest() == legacy["sha256"]
+    ):
+        prior_id = legacy["batch_id"]
+    comparison = compare_valuation(result, prior, prior_id == batch_id)
+    result["valuation_comparison"] = comparison
     lines = ["本次买入批次 (人民币), 查询截止 " + end.isoformat()]
     for order, row in zip(orders, result["latest"], strict=True):
         code = order["code"]
@@ -253,14 +293,17 @@ def run(
             f"净值日匹配依据 {order['nav_date_source']['url']} "
             f"查询 {order['nav_date_source']['queried_on']}。{order['posted_status']}。"
         )
-    if prior and prior.get("common") != result["common"]:
-        lines.append("与上次相比, 批次共同净值端点或其估值发生变化。")
     t = result["common"]
     if t:
         lines.append(
             f"共同日 {t['day']}, 市值 {t['market_value']}, 已核归属净现金 {t['net_cash']}, "
             f"含费成本 {t['gross_cost']} (费用 {t['fee']}), 损益 {t['pnl']} ({t['return_pct']}%)。"
         )
+        lines.append(
+            f"相对确认净额的损益 {comparison['before_purchase_fee']} 元, "
+            f"减去已计入成本的买入费用 {t['fee']} 元, 得到累计损益 {t['pnl']} 元。"
+        )
+        lines.append(comparison["note"])
         if t["day"] <= max(o["nav_date"] for o in orders):
             lines.append("当前共同估值仅到买入基准日, 尚无其后的共同端点。")
     else:

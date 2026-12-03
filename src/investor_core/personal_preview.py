@@ -52,6 +52,8 @@ def preview(
     holdings = {h["code"]: h for h in unique(snapshot["holdings"], "code")}
     values = {c: Decimal(h["value_cny"]) for c, h in holdings.items()}
     weights = {c: percent(h["weight_pct"]) for c, h in holdings.items()}
+    visible_value = sum(values.values(), ZERO)
+    page_weight = sum(weights.values(), ZERO)
     unknown = []
     sectors: dict[str, dict[str, Decimal]] = defaultdict(dict)
     sovereign: dict[str, Decimal] = {}
@@ -111,10 +113,10 @@ def preview(
         if "treasury" in doc:
             sovereign[c] = percent(doc["treasury"])
 
-    def contribution(legs: dict[str, Decimal]) -> Json:
+    def contribution(legs: dict[str, Decimal], *, include_visible: bool = False) -> Json:
         cash = sum((values[c] * v / HUNDRED for c, v in legs.items()), ZERO)
         weight = sum((weights[c] * v / HUNDRED for c, v in legs.items()), ZERO)
-        return {
+        result: Json = {
             "cny": money(cash),
             "snapshot_pct": money(weight),
             "funds": {
@@ -122,6 +124,11 @@ def preview(
                 for c, v in legs.items()
             },
         }
+        if include_visible:
+            result["visible_value_pct"] = (
+                money(cash / visible_value * HUNDRED) if visible_value else None
+            )
+        return result
 
     shared = {
         s: dict(name=names[s], kind=kinds[s], **contribution(legs))
@@ -171,6 +178,8 @@ def preview(
     lines = [
         f"下周只读预览 {week[0]} 至 {week[1]}。预算 {money(budget)} 元, 上周留存不结转。",
         f"持仓按 {snapshot['asof']} 的截图金额及页面占比, 套用 {period} 季报的净资产权重。",
+        f"{len(holdings)} 只可见基金合计 {money(visible_value)} 元, 占平台持仓页总额的"
+        f" {money(page_weight)}% (页面各行四舍五入)。下列穿透占比沿用页面权重。",
         "同一证券按基金分别累计, 同一联接的直接和间接持股合并。金额是截图市值估算。",
     ]
     for c, row in coverage.items():
@@ -183,9 +192,15 @@ def preview(
                 else ""
             )
         )
-    top_total = contribution(top_weights)
+
+    def both_bases(total: Json) -> str:
+        visible_share = total["visible_value_pct"]
+        page = f"约占平台持仓页总额 {total['snapshot_pct']}%"
+        return page + (f", 占可见基金金额 {visible_share}%" if visible_share else "")
+
+    top_total = contribution(top_weights, include_visible=True)
     lines.append(
-        f"前十股票表覆盖截图 {top_total['snapshot_pct']}%, 约 {top_total['cny']} 元。"
+        f"前十股票表穿透金额约 {top_total['cny']} 元, {both_bases(top_total)}。"
         "其余含债券、现金及其他资产, 无法逐一识别。"
     )
     for s, item in shared.items():
@@ -226,10 +241,18 @@ def preview(
             f"仅在本产品所列股票中出现 {attribution['distinct_in_sample']} 元, "
             f"股票明细以外 {attribution['outside']} 元。"
         )
+    shared_totals = {}
     for kind, legs in sums.items():
-        total = contribution(legs)
-        lines.append(f"已核重复{kind}合计 {total['cny']} 元, 占截图 {total['snapshot_pct']}%。")
-    summary = [lines[0], spec["thesis"]]
+        total = contribution(legs, include_visible=True)
+        lines.append(f"已核重复{kind}合计 {total['cny']} 元, {both_bases(total)}。")
+        shared_totals[kind] = total
+    summary = [
+        lines[0],
+        spec["thesis"],
+        f"当前订单材料覆盖 {records['week'][0]} 至 {records['week'][1]}。"
+        f"方案周 {week[0]} 的剩余可投入额待当期核对。下表列整周目标, 预览尚未获批。",
+        "决定当日核本人渠道剩余额度和费用、该周已申请订单 (含在途)及影响建议的新证据。",
+    ]
     for label, (lo, hi) in scenarios.items():
         scenario_effects = {}
         for metric, legs in [("重复股票", sums["股票"]), ("境内制造业", sectors["境内股票制造业"])]:
@@ -276,7 +299,11 @@ def preview(
         "coverage": coverage,
         "portfolio_top": top_total,
         "shared": shared,
-        "shared_totals": {k: contribution(v) for k, v in sums.items()},
+        "shared_totals": shared_totals,
+        "denominators": {
+            "visible_cny": money(visible_value),
+            "page_weight_pct": money(page_weight),
+        },
         "issuer": issuer,
         "sectors": sector,
         "focus": focus,
