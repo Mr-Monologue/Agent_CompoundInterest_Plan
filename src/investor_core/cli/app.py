@@ -98,13 +98,14 @@ def performance_reviews(
     emit_ledger_result({"ok": True, "items": items})
 
 
-def project_root() -> Path:
-    return Path(__file__).resolve().parents[3]
-
-
 def alembic_config() -> Config:
     settings = get_settings()
-    config = Config(str(project_root() / "alembic.ini"))
+    module = Path(__file__).resolve()
+    config_path = module.parents[1] / "_alembic" / "alembic.ini"
+    if not config_path.is_file():
+        # Editable installations use the same migrations directly from the checkout.
+        config_path = module.parents[3] / "alembic.ini"
+    config = Config(str(config_path))
     config.set_main_option("sqlalchemy.url", settings.database_url)
     return config
 

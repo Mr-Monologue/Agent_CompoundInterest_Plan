@@ -2069,6 +2069,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 external_platform=request.external_platform,
                 idempotency_key=request.idempotency_key,
                 external_reference=request.external_reference,
+                reconcile_subscription_id=request.reconcile_subscription_id,
                 expected_confirmation_date=(
                     request.expected_confirmation_date.isoformat()
                     if request.expected_confirmation_date
@@ -2113,6 +2114,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 refunded_amount=str(request.refunded_amount),
                 idempotency_key=request.idempotency_key,
                 external_reference=request.external_reference,
+                order_reference=request.order_reference,
                 reversal_of_confirmation_id=request.reversal_of_confirmation_id,
                 actor_ref=request.actor_ref,
             )
@@ -2200,8 +2202,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         account_id: str | None = None,
         weekly_plan_id: str | None = None,
         status: str | None = None,
+        application_week: date | None = None,
         limit: int = Query(default=100, ge=1, le=500),
     ) -> dict[str, Any]:
+        if application_week is not None:
+            if not portfolio_id or not account_id or weekly_plan_id or status:
+                raise LedgerError("INVALID_WEEK_SCOPE", "请指定账户及组合并包含所有状态。")
+            return success(
+                subscriptions.application_week(
+                    portfolio_id=portfolio_id,
+                    account_id=account_id,
+                    week_start=application_week,
+                )
+            )
         return success(
             {
                 "items": subscriptions.list(

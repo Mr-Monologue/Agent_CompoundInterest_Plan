@@ -237,8 +237,50 @@ class DailyClient:
             channel=channel,
         )
 
-    def week(self) -> Json:
+    def week(
+        self,
+        application_week: str | None = None,
+        *,
+        budget: str | None = None,
+        retained: str | None = None,
+    ) -> Json:
         scope = self.scope()
+        if application_week:
+            response = self.get(
+                "/v1/external-subscriptions", **scope, application_week=application_week
+            )
+            if response.get("week_start") != application_week or "totals" not in response:
+                raise AssistantError("当前 Core 未返回指定申请周的统计。")
+            totals = response["totals"]
+            response["display_text"] = (
+                f"{application_week} 申请周, 共 {len(response['items'])} 笔。"
+                f"累计申请 {totals['requested_amount']}, 当前占用 {totals['budget_occupied']} 元。"
+                f"平台待确认 {totals['pending_external_amount']}, 确认待入账 "
+                f"{totals['confirmed_unbooked_amount']}, 已入账 {totals['booked_amount']} 元。"
+            )
+            if budget is not None or retained is not None:
+                if budget is None or retained is None:
+                    raise AssistantError("请同时提供该周预算和明确留存金额。")
+                try:
+                    values = [Decimal(budget), Decimal(retained)]
+                    if not all(
+                        v.is_finite() and v >= 0 and v == v.quantize(Decimal("0.01"))
+                        for v in values
+                    ):
+                        raise ValueError
+                except (ValueError, InvalidOperation):
+                    raise AssistantError("周预算和留存须为非负金额并最多两位小数。") from None
+                occupied = Decimal(totals["budget_occupied"])
+                balance = values[0] - occupied - values[1]
+                response["budget_reconciliation"] = {
+                    "weekly_budget": format(values[0], ".2f"),
+                    "retained": format(values[1], ".2f"),
+                    "unallocated": format(balance, ".2f"),
+                }
+                response["display_text"] += (
+                    f" 按明确周预算 {budget}、留存 {retained} 核算, 差额 {balance:.2f} 元。"
+                )
+            return response
         plans = self.get("/v1/weekly-plans", portfolio_id=scope["portfolio_id"], limit=500)["items"]
         history_may_be_truncated = len(plans) == 500
         plans = [p for p in plans if p["account_id"] == scope["account_id"]]
@@ -494,6 +536,26 @@ class DailyClient:
         return result
 
 
+def personal_packet_path(requested: Path | bool) -> Path:
+    """Resolve an explicitly requested read-only brief without contacting Core."""
+    if isinstance(requested, Path):
+        return requested
+    configured = os.environ.get("VALUE_DCA_PERSONAL_PACKET")
+    if configured:
+        path = Path(configured).expanduser()
+        if not path.is_file():
+            raise ValueError("Configured VALUE_DCA_PERSONAL_PACKET does not exist")
+        return path
+    cwd = Path.cwd()
+    for folder in (cwd, *cwd.parents):
+        if (folder / "docs" / "LAUNCH_CHECKLIST.md").is_file():
+            path = folder / ".recovery" / "personal" / "daily.json"
+            if path.is_file():
+                return path
+            break
+    raise ValueError("No private packet in the project; configure VALUE_DCA_PERSONAL_PACKET")
+
+
 def main() -> None:
     # Native Windows pipes can default to GBK, which cannot encode all research text.
     # Keep the console's own encoding, but make redirected output lossless UTF-8.
@@ -506,6 +568,43 @@ def main() -> None:
     parser.add_argument("--account")
     parser.add_argument("--json", action="store_true", help="Agent internal structured output")
     sub = parser.add_subparsers(dest="command", required=True)
+    brief = sub.add_parser("research-brief", help="Fetch public prices and build a research brief")
+    brief.add_argument(
+        "--personal", type=Path, nargs="?", const=True, metavar="PACKET",
+        help="Read the project private packet, or an explicit packet path, without Core",
+    )
+    brief.add_argument("--previous", type=Path, help="Compare with a saved personal brief")
+    brief.add_argument("--batch-only", action="store_true")
+    brief.add_argument("--details", action="store_true", help="Show the full personal brief")
+    brief.add_argument("--question", help="Answer a daily investment, budget, order or review")
+    recording = brief.add_mutually_exclusive_group()
+    recording.add_argument("--record-advice", type=Path, metavar="PROPOSAL",
+                       help="Save a prospective personal recommendation and its alternatives")
+    recording.add_argument("--track-advice", type=Path, metavar="EVIDENCE",
+                           help="Link a sourced user decision or original external order to advice")
+    brief.add_argument("--quotes", type=Path, help="Replay quotes from a captured personal brief")
+    brief.add_argument("--start", type=date.fromisoformat)
+    brief.add_argument("--end", type=date.fromisoformat,
+                       default=datetime.now(ZoneInfo("Asia/Shanghai")).date())
+    brief.add_argument("--fund", action="append", default=[])
+    brief.add_argument("--collect-product-pages", type=Path,
+                       help="Collect official product pages into a private directory; no Core")
+    brief.add_argument("--disclosure-text", action="append", type=Path, default=[],
+                       help="Compare two page-numbered 002340 web text excerpts; offline")
+    brief.add_argument("--disclosure-manifest", type=Path,
+                       help="Compare verified externally supplied PDFs; offline")
+    brief.add_argument("--disclosure-code", choices=["022463", "000032", "040046"],
+                       help="Fund in a multi-fund externally supplied PDF manifest")
+    brief.add_argument("--with-market", action="store_true",
+                       help="Add dated public market observation to the disclosure study")
+    brief.add_argument("--research-state-dir", type=Path,
+                       help="Save private disclosure baseline and compare changes")
+    brief.add_argument("--weekly-packet", type=Path,
+                       help="Analyze a source-bound weekly packet alongside its disclosure")
+    brief.add_argument("--market-only", action="store_true",
+                       help="Skip local Core; fund arguments are a watchlist, not holdings")
+    observation = sub.add_parser("market-observation", help="Read source-bound market evidence")
+    observation.add_argument("packet", type=Path)
     validation = sub.add_parser("peer-validation", help="Read archived comparison validation")
     validation.add_argument("--anchor", required=True)
     validation.add_argument("--cohort")
@@ -524,7 +623,10 @@ def main() -> None:
     refresh.add_argument("--resume", action="store_true")
     sub.add_parser("investment")
     sub.add_parser("context")
-    sub.add_parser("week")
+    week = sub.add_parser("week")
+    week.add_argument("--budget")
+    week.add_argument("--retained")
+    week.add_argument("--application-week", help="按周一日期查看该周申请及后续确认")
     decision = sub.add_parser("decision-review", aliases=["查看人工决定复盘"])
     decision.add_argument("--plan")
     plan = sub.add_parser("plan")
@@ -564,6 +666,213 @@ def main() -> None:
     flow.add_argument("--confirmation", default="")
     flow.add_argument("--parent", default="")
     args = parser.parse_args()
+    result: Any
+    if args.command == "research-brief" and args.personal:
+        from investor_core.personal_brief import run
+
+        try:
+            packet = personal_packet_path(args.personal)
+            if args.record_advice or args.track_advice:
+                from investor_core.personal_advice import record_advice
+                from investor_core.personal_execution import track_advice
+
+                if args.quotes or args.previous or args.batch_only or args.details or args.question:
+                    parser.error("Archive evidence separately from a query")
+                result = (record_advice(packet, args.record_advice) if args.record_advice
+                          else track_advice(packet, args.track_advice))
+            else:
+                result = run(packet, args.end, args.quotes, args.batch_only, args.previous)
+                if args.question or (
+                    not args.details and not args.batch_only and result.get("advice_execution")
+                ):
+                    from investor_core.personal_daily import answer
+
+                    if args.batch_only:
+                        parser.error("--question requires the full personal brief")
+                    client = DailyClient(args.core_url, portfolio_id=args.portfolio,
+                                         account_id=args.account)
+                    try:
+                        result = answer(packet, result, client, args.question or "看看我的投资")
+                    finally:
+                        client.close()
+                elif args.details and not args.batch_only:
+                    result["display_text"] = result["full_text"]
+        except (OSError, ValueError, KeyError, ArithmeticError, TypeError) as exc:
+            parser.exit(2, f"Invalid personal evidence: {exc}\n")
+        print(
+            json.dumps(result, ensure_ascii=False, indent=2)
+            if args.json else result["display_text"]
+        )
+        return
+    if args.command == "research-brief" and any(
+        (args.details, args.record_advice, args.track_advice, args.question)
+    ):
+        parser.error("Personal advice options require --personal")
+    if args.command == "research-brief":
+        from investor_core.research_brief import PublicResearch, default_start, render
+
+        if args.disclosure_code and not args.disclosure_manifest:
+            parser.exit(2, "--disclosure-code requires --disclosure-manifest.\n")
+        if args.weekly_packet and (not args.disclosure_manifest or not args.research_state_dir):
+            parser.exit(2, "--weekly-packet requires a manifest and research state.\n")
+        if args.disclosure_text or args.disclosure_manifest:
+            from investor_core.fund_report_text import compare, parse
+            from investor_core.fund_report_text import render as render_disclosure
+
+            if args.disclosure_text and args.disclosure_manifest:
+                parser.exit(2, "Choose PDF manifest or text excerpts, not both.\n")
+            if args.disclosure_code:
+                from investor_core.fund_pdf_bundle import parse_bundle, render_bundle
+
+                try:
+                    reports = parse_bundle(args.disclosure_manifest, args.disclosure_code)
+                except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
+                    parser.exit(2, f"Invalid supplied reports: {exc}\n")
+                result = {"reports": reports, "display_text": render_bundle(reports)}
+                if args.research_state_dir:
+                    from investor_core.research_state import (
+                        format_result,
+                        make_snapshot,
+                        save_and_compare,
+                    )
+
+                    lines = result["display_text"].splitlines()
+                    judgment = next((line for line in lines if line.startswith("判断:")),
+                                    "未生成判断")
+                    follow_up = "\n".join(line for line in lines
+                                          if line.startswith("改变判断的证据:"))
+                    snapshot = make_snapshot(args.disclosure_code, reports, judgment, follow_up)
+                    result["research_state"] = save_and_compare(args.research_state_dir, snapshot)
+                    state_text = format_result(result["research_state"])
+                    result["display_text"] += "\n研究基线: " + state_text
+                if args.weekly_packet:
+                    from investor_core.weekly_fund_study import study
+
+                    try:
+                        weekly = study(args.weekly_packet, args.research_state_dir,
+                                       expected_code=args.disclosure_code)
+                    except (OSError, ValueError, KeyError, TypeError) as exc:
+                        parser.exit(2, f"Invalid weekly observation: {exc}\n")
+                    result["weekly_study"] = weekly
+                    result["display_text"] += "\n\n" + weekly["display_text"]
+                if args.with_market:
+                    try:
+                        result["market_observation"] = PublicResearch().run(
+                            args.start or default_start(args.end), args.end, [args.disclosure_code])
+                    except (OSError, ValueError) as exc:
+                        result["market_observation"] = {"status": "UNAVAILABLE",
+                                                        "error": type(exc).__name__}
+                    market_result = result["market_observation"]
+                    result["display_text"] += "\n\n近期行情观察 (独立数据日期):\n" + (
+                        "行情不可用; 仍保留定期报告研究。"
+                        if market_result.get("status") == "UNAVAILABLE" else render(market_result))
+                print(json.dumps(result, ensure_ascii=False, indent=2) if args.json
+                      else result["display_text"])
+                return
+            if args.disclosure_text and len(args.disclosure_text) != 2:
+                parser.exit(2, "Provide exactly two --disclosure-text paths, older first.\n")
+            try:
+                if args.disclosure_manifest:
+                    from investor_core.fund_pdf import parse_manifest
+
+                    older, newer = parse_manifest(args.disclosure_manifest)
+                else:
+                    older, newer = (parse(path) for path in args.disclosure_text)
+                result = {"previous": older, "current": newer, "analysis": compare(older, newer)}
+            except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
+                parser.exit(2, f"Invalid disclosure excerpts: {exc}\n")
+            if args.research_state_dir:
+                from investor_core.research_state import (
+                    format_result,
+                    make_snapshot,
+                    save_and_compare,
+                )
+
+                snapshot = make_snapshot(newer["identity"], [older, newer],
+                                         result["analysis"]["judgment"],
+                                         result["analysis"]["follow_up"],
+                                         parser_version="002340-section-5.3.1-v2")
+                result["research_state"] = save_and_compare(args.research_state_dir, snapshot)
+            if args.with_market:
+                try:
+                    market = PublicResearch().run(args.start or default_start(args.end), args.end,
+                                                  [newer["identity"]])
+                    result["market_observation"] = market
+                except (OSError, ValueError) as exc:
+                    result["market_observation"] = {"status": "UNAVAILABLE",
+                                                    "error": type(exc).__name__}
+            if args.weekly_packet:
+                from investor_core.weekly_fund_study import study
+
+                try:
+                    weekly = study(args.weekly_packet, args.research_state_dir,
+                                   expected_code=newer["identity"])
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    parser.exit(2, f"Invalid weekly observation: {exc}\n")
+                result["weekly_study"] = weekly
+            if args.json:
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+            else:
+                output = render_disclosure(older, newer, result["analysis"])
+                if args.research_state_dir:
+                    output += "\n研究基线: " + format_result(result["research_state"])
+                if args.weekly_packet:
+                    output += "\n\n" + result["weekly_study"]["display_text"]
+                if args.with_market:
+                    market_result = result["market_observation"]
+                    output += "\n\n近期行情观察 (独立数据日期):\n"
+                    output += ("行情不可用; 仍保留定期报告研究。"
+                               if market_result.get("status") == "UNAVAILABLE"
+                               else render(market_result))
+                print(output)
+            return
+
+        if args.collect_product_pages:
+            from investor_core.fund_documents import collect_product
+
+            try:
+                result = [collect_product(code, args.collect_product_pages) for code in args.fund]
+            except (ValueError, OSError) as exc:
+                parser.exit(2, f"Product collection failed: {exc}\n")
+            if not result:
+                parser.exit(2, "Provide at least one --fund.\n")
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            if all(item["status"] == "REFRESH_FAILED" for item in result):
+                parser.exit(1)
+            return
+
+        portfolio = None
+        core_error = None
+        funds = list(args.fund)
+        if not args.market_only:
+            core = DailyClient(args.core_url, portfolio_id=args.portfolio, account_id=args.account)
+            try:
+                portfolio = core.get("/v1/portfolio-brief", **core.scope())
+                funds.extend(position["holding"]["instrument_code"]
+                             for position in portfolio["valuation"]["positions"])
+            except (AssistantError, KeyError, TypeError) as exc:
+                core_error = type(exc).__name__
+            finally:
+                core.close()
+        try:
+            result = PublicResearch().run(args.start or default_start(args.end), args.end, funds)
+        except (ValueError, OSError) as exc:
+            parser.exit(2, f"Research request failed: {exc}\n")
+        result["portfolio"] = portfolio
+        result["core_error"] = core_error
+        result["display_text"] = render(result)
+        print(json.dumps(result, ensure_ascii=False, indent=2) if args.json
+              else result["display_text"])
+        return
+    if args.command == "market-observation":
+        from investor_core.market_observation import load_report
+
+        try:
+            report = load_report(args.packet)
+        except (OSError, ValueError) as exc:
+            parser.exit(2, f"Invalid observation packet: {exc}\n")
+        print(report.model_dump_json(indent=2) if args.json else report.display_text)
+        return
     client = DailyClient(args.core_url, portfolio_id=args.portfolio, account_id=args.account)
     try:
         if args.command in {"decision-review", "查看人工决定复盘"}:
@@ -611,6 +920,10 @@ def main() -> None:
                 portfolio_id=client.scope()["portfolio_id"],
                 instrument_code=args.code,
             )
+        elif args.command == "week":
+            if (args.budget or args.retained) and not args.application_week:
+                parser.error("预算和留存需配合 --application-week 使用。")
+            result = client.week(args.application_week, budget=args.budget, retained=args.retained)
         elif args.command == "thesis":
             result = client.get(
                 "/v1/research-thesis",

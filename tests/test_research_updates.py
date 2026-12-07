@@ -302,7 +302,12 @@ def test_update_migration_preserves_every_existing_table(tmp_path):
             )
         ]
 
-    assert original(before) == original(after)
+    from conftest import assert_optional_plan_dump
+
+    assert_optional_plan_dump(original(before), original(after))
+    with sqlite3.connect(db) as c:
+        assert c.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        assert c.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
 def test_failed_parse_raw_evidence_retained(tmp_path, monkeypatch):
