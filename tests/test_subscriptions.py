@@ -9,8 +9,11 @@ from pathlib import Path
 from threading import Barrier
 
 import pytest
+from fastapi.testclient import TestClient
 from test_planning import configured_services
 
+from investor_core.api.app import create_app
+from investor_core.daily_client import DailyClient
 from investor_core.ledger import (
     JsonDict,
     LedgerError,
@@ -1792,3 +1795,151 @@ def test_two_funds_in_one_frozen_plan_track_independent_submissions(tmp_path: Pa
         "CORE01": "50.00",
         "CORE02": "50.00",
     }
+
+
+def test_application_week_without_plan_uses_external_order_once(tmp_path: Path) -> None:
+    database_path = tmp_path / "synthetic.db"
+    ledger, _, portfolio, account = configured_services(database_path)
+    with TestClient(create_app(ledger.settings)) as http:
+
+        def post(path, **body):
+            response = http.post("/v1/" + path, json=body)
+            assert response.status_code == 200, response.text
+            return response.json()["data"]
+
+        def commit(draft):
+            return post(
+                f"external-subscription-drafts/{draft['draft']['id']}/commit",
+                confirmation_token=draft["confirmation_token"],
+                confirmed_by="tester",
+            )["subscription"]
+
+        def application(code, amount, key, **extra):
+            return post(
+                "external-subscription-drafts",
+                portfolio_id=portfolio,
+                account_id=account,
+                instrument_code=code,
+                requested_amount=amount,
+                idempotency_key=key,
+                external_platform="fixture",
+                submitted_at="2026-08-02T23:00:00+08:00",
+                submitted_business_date="2026-08-03",
+                **extra,
+            )
+
+        def week(day="2026-07-27"):
+            return http.get(
+                "/v1/external-subscriptions",
+                params={
+                    "portfolio_id": portfolio,
+                    "account_id": account,
+                    "application_week": day,
+                },
+            ).json()["data"]
+
+        assert week()["items"] == []
+        assert week()["totals"]["budget_occupied"] == "0.00"
+        original = ledger.list_holdings(portfolio_id=portfolio, account_id=account)
+        first = commit(application("CORE01", "90", "first"))
+        second = commit(application("SAT01", "40", "second"))
+        assert first["weekly_plan_id"] is None and first["external_reference"] is None
+        assert week()["totals"]["pending_external_amount"] == "130.00"
+        repeat = application("CORE01", "90", "second-source")
+        duplicate = http.post(
+            f"/v1/external-subscription-drafts/{repeat['draft']['id']}/commit",
+            json={"confirmation_token": repeat["confirmation_token"], "confirmed_by": "tester"},
+        )
+        assert duplicate.status_code == 409 and first["id"] in duplicate.text
+        assert ledger.list_holdings(portfolio_id=portfolio, account_id=account) == original
+
+        linked = commit(
+            application(
+                "SAT01",
+                "40",
+                "receipt-reference",
+                reconcile_subscription_id=second["id"],
+                external_reference="fixture-sat",
+            )
+        )
+        assert linked["id"] == second["id"] and linked["external_reference"] == "fixture-sat"
+        client = DailyClient(client=http)
+        observed = client.week("2026-07-27", budget="200", retained="70")
+        assert observed["budget_reconciliation"] == {
+            "weekly_budget": "200.00",
+            "retained": "70.00",
+            "unallocated": "0.00",
+        }
+
+        def partial(key):
+            return post(
+                f"external-subscriptions/{first['id']}/confirmation-drafts",
+                confirmed_at_precision="DATE_ONLY",
+                confirmation_business_date="2026-08-05",
+                nav_date="2026-08-03",
+                nav="1",
+                confirmed_shares="39.97",
+                confirmed_amount="39.97",
+                fee="0.03",
+                order_reference="synthetic-order",
+                idempotency_key=key,
+            )
+
+        result = commit(partial("receipt"))
+        assert result["external_reference"] == "synthetic-order"
+        receipt = result["confirmations"][0]
+        assert receipt["confirmed_at_precision"] == "DATE_ONLY"
+        assert (receipt["nav_date"], receipt["confirmation_business_date"]) == (
+            "2026-08-03",
+            "2026-08-05",
+        )
+        repeated = partial("receipt-another-image")
+        redundant = http.post(
+            f"/v1/external-subscription-drafts/{repeated['draft']['id']}/commit",
+            json={"confirmation_token": repeated["confirmation_token"], "confirmed_by": "tester"},
+        )
+        assert redundant.status_code == 409
+        assert len(week()["items"]) == 2
+        assert week()["totals"]["confirmed_unbooked_amount"] == "40.00"
+        assert week()["totals"]["budget_occupied"] == "130.00"
+        assert ledger.list_holdings(portfolio_id=portfolio, account_id=account) == original
+        draft = post(
+            f"external-subscription-confirmations/{receipt['id']}/transaction-drafts",
+            idempotency_key="book",
+        )
+        assert draft["plan_linked_amount"] is None
+        posted = post(
+            f"external-subscription-confirmations/{receipt['id']}/transaction-drafts/{draft['draft']['id']}/commit",
+            confirmation_token=draft["confirmation_token"],
+            confirmed_by="tester",
+        )
+        assert posted["weekly_plan"] is None
+        assert (
+            posted["transaction"]["amount"] == "40.00" and posted["subscription"]["fee"] == "0.03"
+        )
+        previous = next(h for h in original if h["instrument_code"] == "CORE01")
+        assert Decimal(posted["holding"]["cost_amount"]) - Decimal(previous["cost_amount"]) == 40
+        assert week()["totals"]["booked_amount"] == "40.00"
+        assert week()["totals"]["budget_occupied"] == "130.00"
+        assert week("2026-08-03")["totals"]["budget_occupied"] == "0.00"
+        commit(
+            post(
+                f"external-subscriptions/{second['id']}/status-drafts",
+                target_status="REJECTED",
+                reason="synthetic rejection",
+                idempotency_key="reject",
+            )
+        )
+        totals = week()["totals"]
+        assert totals["requested_amount"] == "130.00"
+        assert totals["budget_occupied"] == "90.00"
+        assert totals["cancelled_amount"] == "40.00"
+        assert len(week()["items"]) == 2
+        with sqlite3.connect(database_path) as connection:
+            for table in (
+                "investment_plans",
+                "manual_investment_decisions",
+                "plan_execution_links",
+            ):
+                assert connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone() == (0,)
+        assert client.week("2026-07-27")["totals"] == totals

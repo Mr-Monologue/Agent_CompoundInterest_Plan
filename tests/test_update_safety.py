@@ -6,6 +6,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+from functools import cache
 from pathlib import Path
 
 import pytest
@@ -17,11 +18,37 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+def shell_environment(env=None):
+    # Let the child edition resolve its own built-in modules (5.1 and 7 differ).
+    return {
+        k: v for k, v in (os.environ if env is None else env).items() if k.upper() != "PSMODULEPATH"
+    }
+
+
+@cache
+def powershell_command():
+    command = [PS, "-NoProfile", "-NonInteractive"]
+    policies = (
+        subprocess.check_output(
+            [*command, "-Command", "(Get-ExecutionPolicy -List).ExecutionPolicy -join ','"],
+            text=True,
+            env=shell_environment(),
+        )
+        .strip()
+        .split(",")
+    )
+    # Windows PowerShell defaults to Restricted when every scope is unconfigured.
+    # Run local test scripts in this child process only; honor every configured policy.
+    if policies and all(p == "Undefined" for p in policies):
+        command.extend(["-ExecutionPolicy", "RemoteSigned"])
+    return command
+
+
 def call(script, cwd, env=None):
     return subprocess.run(
-        [PS, "-NoProfile", "-NonInteractive", "-Command", script],
+        [*powershell_command(), "-Command", script],
         cwd=cwd,
-        env=env,
+        env=shell_environment(env),
         capture_output=True,
         text=True,
         timeout=120,
@@ -134,9 +161,9 @@ catch {{ Write-Output $_.Exception.Message; exit 0 }}
     )
     before = (root / "data/investor.db").read_bytes()
     result = subprocess.run(
-        [PS, "-NoProfile", "-File", str(wrapper)],
+        [*powershell_command(), "-File", str(wrapper)],
         cwd=tmp_path,
-        env=env,
+        env=shell_environment(env),
         capture_output=True,
         text=True,
         timeout=120,

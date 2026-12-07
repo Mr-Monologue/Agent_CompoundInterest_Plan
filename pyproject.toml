@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "value-dca-agent"
-version = "0.48.0"
+version = "0.49.0"
 description = "Local-first deterministic core and Hermes integration for a personal value DCA assistant"
 readme = "README.md"
 requires-python = ">=3.11,<3.13"
@@ -15,6 +15,7 @@ dependencies = [
   "fastapi>=0.115,<1",
   "httpx[socks]>=0.28,<1",
   "mcp[cli]>=1.2,<2",
+  "pypdf>=6.21.4,<7",
   "pydantic-settings>=2.9,<3",
   "pyyaml>=6,<7",
   "sqlalchemy>=2.0,<3",
@@ -40,7 +41,15 @@ investor-core = "investor_core.api.app:main"
 investor-mcp = "investor_mcp.server:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/investor_core", "src/investor_mcp"]
+only-include = ["src/investor_core", "src/investor_mcp", "migrations"]
+dev-mode-dirs = ["src"]
+
+[tool.hatch.build.targets.wheel.sources]
+"src" = ""
+"migrations" = "investor_core/_alembic/migrations"
+
+[tool.hatch.build.targets.wheel.force-include]
+"alembic.ini" = "investor_core/_alembic/alembic.ini"
 
 [tool.pytest.ini_options]
 addopts = "-q --strict-markers"

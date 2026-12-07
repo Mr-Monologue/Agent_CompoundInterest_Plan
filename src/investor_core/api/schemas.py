@@ -616,7 +616,7 @@ class WeeklyReportDraftCreateRequest(RequestModel):
 class ExternalSubscriptionSubmissionDraftRequest(RequestModel):
     portfolio_id: str = Field(min_length=1, max_length=80)
     account_id: str = Field(min_length=1, max_length=80)
-    weekly_plan_id: str = Field(min_length=1, max_length=80)
+    weekly_plan_id: str | None = Field(default=None, min_length=1, max_length=80)
     instrument_code: str = Field(min_length=1, max_length=40)
     requested_amount: Decimal = Field(gt=0)
     submitted_at: datetime
@@ -624,6 +624,7 @@ class ExternalSubscriptionSubmissionDraftRequest(RequestModel):
     external_platform: str = Field(min_length=1, max_length=120)
     idempotency_key: str = Field(min_length=1, max_length=200)
     external_reference: str | None = Field(default=None, max_length=200)
+    reconcile_subscription_id: str | None = Field(default=None, min_length=1, max_length=80)
     expected_confirmation_date: date | None = None
     source: Literal["USER_REPORTED", "PLATFORM_RECEIPT"] = "USER_REPORTED"
     actor_ref: str = Field(default="hermes", min_length=1, max_length=120)
@@ -654,6 +655,7 @@ class ExternalSubscriptionConfirmationDraftRequest(RequestModel):
     refunded_amount: Decimal = Field(default=Decimal("0"), ge=0)
     idempotency_key: str = Field(min_length=1, max_length=200)
     external_reference: str | None = Field(default=None, max_length=200)
+    order_reference: str | None = Field(default=None, max_length=200)
     reversal_of_confirmation_id: str | None = Field(default=None, max_length=80)
     actor_ref: str = Field(default="hermes", min_length=1, max_length=120)
 

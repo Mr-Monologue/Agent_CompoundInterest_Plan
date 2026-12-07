@@ -146,7 +146,7 @@ class SubscriptionService:
                    p.plan_date, p.status AS plan_status
             FROM external_subscriptions s
             JOIN instruments i ON i.id=s.instrument_id
-            JOIN investment_plans p ON p.id=s.weekly_plan_id
+            LEFT JOIN investment_plans p ON p.id=s.weekly_plan_id
         """
 
     def _subscription_row(
@@ -247,7 +247,7 @@ class SubscriptionService:
         confirmations = self._active_confirmation_rows(connection, str(row["id"]))
         confirmation_items: list[JsonDict] = []
         confirmed_unbooked = 0
-        booked_plan_amount = 0
+        booked_gross = 0
         for item in confirmations:
             precision = str(item["confirmed_at_precision"])
             confirmed_at = str(item["confirmed_at"])
@@ -258,7 +258,7 @@ class SubscriptionService:
             cash_use = int(item["confirmed_amount_minor"]) + int(item["fee_minor"])
             gross_amount = int(item["gross_amount_minor"] or cash_use)
             if active_transaction:
-                booked_plan_amount += int(item["plan_linked_amount_minor"] or gross_amount)
+                booked_gross += gross_amount
             else:
                 confirmed_unbooked += gross_amount
             confirmation_items.append(
@@ -311,9 +311,9 @@ class SubscriptionService:
             "id": str(row["id"]),
             "portfolio_id": str(row["portfolio_id"]),
             "account_id": str(row["account_id"]),
-            "weekly_plan_id": str(row["weekly_plan_id"]),
-            "plan_date": str(row["plan_date"]),
-            "plan_status": str(row["plan_status"]),
+            "weekly_plan_id": row["weekly_plan_id"],
+            "plan_date": row["plan_date"],
+            "plan_status": row["plan_status"],
             "instrument_id": str(row["instrument_id"]),
             "instrument_code": str(row["instrument_code"]),
             "instrument_name": str(row["instrument_name"]),
@@ -328,7 +328,9 @@ class SubscriptionService:
             "pending_external_amount": _money(pending_external),
             "confirmed_amount": _money(int(row["confirmed_amount_minor"])),
             "confirmed_unbooked_amount": _money(confirmed_unbooked),
-            "booked_plan_amount": _money(booked_plan_amount),
+            "booked_amount": _money(booked_gross),
+            "booked_plan_amount": _money(booked_gross if row["weekly_plan_id"] else 0),
+            "budget_occupied": _money(pending_external + confirmed_unbooked + booked_gross),
             "in_flight_amount": _money(pending_external + confirmed_unbooked),
             "fee": _money(int(row["fee_minor"])),
             "refunded_amount": _money(int(row["refunded_amount_minor"])),
@@ -476,12 +478,31 @@ class SubscriptionService:
         finally:
             connection.close()
 
+    @staticmethod
+    def _attach_order_reference(
+        connection: sqlite3.Connection,
+        row: sqlite3.Row,
+        reference: str,
+        now: str,
+    ) -> None:
+        other = connection.execute(
+            "SELECT id FROM external_subscriptions WHERE account_id=? "
+            "AND external_platform=? AND external_reference=? AND id<>?",
+            (row["account_id"], row["external_platform"], reference, row["id"]),
+        ).fetchone()
+        if other or row["external_reference"] not in (None, reference):
+            raise LedgerError("ORDER_REFERENCE_CONFLICT", "订单号与已有记录冲突。", http_status=409)
+        connection.execute(
+            "UPDATE external_subscriptions SET external_reference=?, updated_at=? WHERE id=?",
+            (reference, now, row["id"]),
+        )
+
     def create_submission_draft(
         self,
         *,
         portfolio_id: str,
         account_id: str,
-        weekly_plan_id: str,
+        weekly_plan_id: str | None = None,
         instrument_code: str,
         requested_amount: str,
         submitted_at: str,
@@ -489,6 +510,7 @@ class SubscriptionService:
         external_platform: str,
         idempotency_key: str,
         external_reference: str | None = None,
+        reconcile_subscription_id: str | None = None,
         expected_confirmation_date: str | None = None,
         source: str = "USER_REPORTED",
         actor_ref: str = "hermes",
@@ -519,9 +541,13 @@ class SubscriptionService:
             "submitted_business_date": business_date.isoformat(),
             "expected_confirmation_date": expected.isoformat() if expected else None,
             "external_platform": external_platform.strip(),
-            "external_reference": external_reference.strip() if external_reference else None,
+            "external_reference": (external_reference or "").strip() or None,
             "source": source.strip().upper(),
         }
+        if reconcile_subscription_id:
+            if not payload["external_reference"]:
+                raise LedgerError("ORDER_REFERENCE_REQUIRED", "补录原订单号需要平台凭据。")
+            payload["reconcile_subscription_id"] = reconcile_subscription_id
         if not payload["external_platform"]:
             raise LedgerError("PLATFORM_REQUIRED", "必须记录外部申购平台。")
         return self._create_draft(
@@ -671,6 +697,7 @@ class SubscriptionService:
         refunded_amount: str,
         idempotency_key: str,
         external_reference: str | None = None,
+        order_reference: str | None = None,
         reversal_of_confirmation_id: str | None = None,
         confirmed_at_precision: str = "EXACT",
         actor_ref: str = "hermes",
@@ -699,6 +726,8 @@ class SubscriptionService:
             refunded_amount=refunded_amount,
             external_reference=external_reference,
         )
+        if order_reference and order_reference.strip():
+            payload["order_reference"] = order_reference.strip()
         return self._create_draft(
             action="CONFIRM",
             subscription_id=subscription_id,
@@ -1037,6 +1066,8 @@ class SubscriptionService:
                 ),
                 external_reference=old_payload.get("external_reference"),
             )
+            if old_payload.get("order_reference"):
+                new_payload["order_reference"] = old_payload["order_reference"]
             new_payload_hash = _hash(new_payload)
             if hmac.compare_digest(new_payload_hash, old_payload_hash):
                 self._rollback_and_raise(
@@ -1295,34 +1326,53 @@ class SubscriptionService:
             payload = json.loads(str(draft["payload_json"]))
             now = _iso(self._now())
             committed_entity_id: str
-            if action == "SUBMIT":
-                plan = connection.execute(
-                    "SELECT * FROM investment_plans WHERE id=?",
-                    (payload["weekly_plan_id"],),
-                ).fetchone()
-                if plan is None or str(plan["status"]) not in {
-                    "FROZEN",
-                    "PARTIALLY_EXECUTED",
-                }:
-                    self._rollback_and_raise(
-                        connection,
-                        LedgerError(
-                            "PLAN_NOT_OPEN_FOR_SUBMISSION",
-                            "只有已冻结或部分执行的周计划可以记录外部申购。",
-                            http_status=409,
-                        ),
+            if action == "SUBMIT" and payload.get("reconcile_subscription_id"):
+                subscription_id = payload["reconcile_subscription_id"]
+                row = self._subscription_row(connection, subscription_id)
+                identity = (
+                    "portfolio_id",
+                    "account_id",
+                    "external_platform",
+                    "instrument_code",
+                    "requested_amount_minor",
+                    "submitted_at",
+                )
+                if any(row[field] != payload[field] for field in identity):
+                    raise LedgerError(
+                        "ORDER_REFERENCE_CONFLICT", "平台凭据与原申请不匹配。", http_status=409
                     )
-                if str(plan["portfolio_id"]) != payload["portfolio_id"] or str(
-                    plan["account_id"]
-                ) != payload["account_id"]:
-                    self._rollback_and_raise(
-                        connection,
-                        LedgerError(
-                            "SUBSCRIPTION_CONTEXT_MISMATCH",
-                            "申购与周计划的组合或账户不一致。",
-                            http_status=409,
-                        ),
-                    )
+                self._attach_order_reference(connection, row, payload["external_reference"], now)
+                committed_entity_id = subscription_id
+            elif action == "SUBMIT":
+                if payload["weekly_plan_id"] is not None:
+                    plan = connection.execute(
+                        "SELECT * FROM investment_plans WHERE id=?",
+                        (payload["weekly_plan_id"],),
+                    ).fetchone()
+                    if plan is None or str(plan["status"]) not in {
+                        "FROZEN",
+                        "PARTIALLY_EXECUTED",
+                    }:
+                        self._rollback_and_raise(
+                            connection,
+                            LedgerError(
+                                "PLAN_NOT_OPEN_FOR_SUBMISSION",
+                                "只有已冻结或部分执行的周计划可以记录外部申购。",
+                                http_status=409,
+                            ),
+                        )
+                    if (
+                        str(plan["portfolio_id"]) != payload["portfolio_id"]
+                        or str(plan["account_id"]) != payload["account_id"]
+                    ):
+                        self._rollback_and_raise(
+                            connection,
+                            LedgerError(
+                                "SUBSCRIPTION_CONTEXT_MISMATCH",
+                                "申购与周计划的组合或账户不一致。",
+                                http_status=409,
+                            ),
+                        )
                 instrument = connection.execute(
                     "SELECT * FROM instruments WHERE code=? AND status='ACTIVE'",
                     (payload["instrument_code"],),
@@ -1347,25 +1397,59 @@ class SubscriptionService:
                             "ACCOUNT_NOT_FOUND", "没有找到活动账户。", http_status=409
                         ),
                     )
-                _, _, capacity = self._plan_capacity(
-                    connection,
-                    plan_id=payload["weekly_plan_id"],
-                    instrument_id=str(instrument["id"]),
-                )
                 requested = int(payload["requested_amount_minor"])
-                if requested > capacity:
-                    self._rollback_and_raise(
-                        connection,
-                        LedgerError(
-                            "SUBSCRIPTION_EXCEEDS_PLAN_REMAINING",
-                            "申购金额超过该基金尚未安排的计划金额。",
-                            http_status=409,
-                            details={
-                                "requested_amount": _money(requested),
-                                "available_plan_amount": _money(capacity),
-                            },
+                reference = payload["external_reference"]
+                matches = connection.execute(
+                    """
+                    SELECT id FROM external_subscriptions
+                    WHERE portfolio_id=? AND account_id=? AND external_platform=? AND (
+                        external_reference=? OR (
+                            instrument_id=? AND submitted_at=? AND requested_amount_minor=?
+                            AND (external_reference IS NULL OR ? IS NULL)
+                        )
+                    ) LIMIT 2
+                    """,
+                    (
+                        payload["portfolio_id"],
+                        payload["account_id"],
+                        payload["external_platform"],
+                        reference,
+                        instrument["id"],
+                        payload["submitted_at"],
+                        requested,
+                        reference,
+                    ),
+                ).fetchall()
+                if matches:
+                    raise LedgerError(
+                        "SUBSCRIPTION_MATCH_REQUIRES_REVIEW",
+                        "请回读申请特征或订单号相同的原订单。",
+                        http_status=409,
+                        details=(
+                            {"subscription_id": matches[0]["id"]}
+                            if len(matches) == 1
+                            else {"multiple_matches": True}
                         ),
                     )
+                if payload["weekly_plan_id"] is not None:
+                    _, _, capacity = self._plan_capacity(
+                        connection,
+                        plan_id=payload["weekly_plan_id"],
+                        instrument_id=str(instrument["id"]),
+                    )
+                    if requested > capacity:
+                        self._rollback_and_raise(
+                            connection,
+                            LedgerError(
+                                "SUBSCRIPTION_EXCEEDS_PLAN_REMAINING",
+                                "申购金额超过该基金尚未安排的计划金额。",
+                                http_status=409,
+                                details={
+                                    "requested_amount": _money(requested),
+                                    "available_plan_amount": _money(capacity),
+                                },
+                            ),
+                        )
                 subscription_id = str(uuid4())
                 connection.execute(
                     """
@@ -1484,6 +1568,10 @@ class SubscriptionService:
                         refunded_amount=_money(int(payload["refunded_amount_minor"])),
                         external_reference=payload.get("external_reference"),
                     )
+                    order_reference = payload.get("order_reference")
+                    if order_reference:
+                        validated_payload["order_reference"] = order_reference.strip()
+                        self._attach_order_reference(connection, row, order_reference, now)
                     if validated_payload != payload:
                         self._rollback_and_raise(
                             connection,
@@ -1498,6 +1586,42 @@ class SubscriptionService:
                         subscription_id=subscription_id,
                         payload=payload,
                     )
+                    duplicate = connection.execute(
+                        """
+                        SELECT id FROM external_subscription_confirmations
+                        WHERE subscription_id=? AND kind='CONFIRMATION'
+                          AND reversed_by_confirmation_id IS NULL AND (
+                            external_reference=? OR
+                            (confirmation_business_date=? AND nav_date=? AND nav_micros=?
+                             AND confirmed_shares_micros=? AND confirmed_amount_minor=?
+                             AND fee_minor=? AND refunded_amount_minor=?
+                             AND (external_reference IS NULL OR ? IS NULL)
+                             AND (confirmed_at=? OR confirmed_at_precision='DATE_ONLY'
+                                  OR ?='DATE_ONLY'))
+                          ) LIMIT 1
+                        """,
+                        (
+                            subscription_id,
+                            payload["external_reference"],
+                            payload["confirmation_business_date"],
+                            payload["nav_date"],
+                            payload["nav_micros"],
+                            payload["confirmed_shares_micros"],
+                            payload["confirmed_amount_minor"],
+                            payload["fee_minor"],
+                            payload["refunded_amount_minor"],
+                            payload["external_reference"],
+                            payload["confirmed_at"],
+                            payload["confirmed_at_precision"],
+                        ),
+                    ).fetchone()
+                    if duplicate:
+                        raise LedgerError(
+                            "CONFIRMATION_MATCH_REQUIRES_REVIEW",
+                            "请核对已有份额确认。",
+                            http_status=409,
+                            details={"confirmation_id": duplicate["id"]},
+                        )
                     confirmation_id = str(uuid4())
                     connection.execute(
                         """
@@ -1620,7 +1744,11 @@ class SubscriptionService:
                 connection,
                 actor_type="USER",
                 actor_ref=actor,
-                action=f"EXTERNAL_SUBSCRIPTION_{action}_COMMITTED",
+                action=(
+                    "EXTERNAL_SUBSCRIPTION_ORDER_REFERENCE_RECONCILED"
+                    if payload.get("reconcile_subscription_id")
+                    else f"EXTERNAL_SUBSCRIPTION_{action}_COMMITTED"
+                ),
                 entity_type=(
                     "external_subscription_confirmation"
                     if action in {"CONFIRM", "REVERSE_CONFIRMATION"}
@@ -1691,6 +1819,45 @@ class SubscriptionService:
                 self._subscription_data(connection, row)
                 for row in connection.execute(query, parameters).fetchall()
             ]
+
+    def application_week(self, *, portfolio_id: str, account_id: str, week_start: date) -> JsonDict:
+        """Attribute the latest state of each order to its local application week."""
+        if week_start.weekday() != 0:
+            raise LedgerError("INVALID_WEEK_START", "申请周须从星期一开始。")
+        zone = ZoneInfo(self.settings.timezone)
+        start = datetime.combine(week_start, time.min, tzinfo=zone)
+        stop = start + timedelta(days=7)
+        with self._connect() as connection:
+            connection.execute("BEGIN")
+            rows = connection.execute(
+                self._subscription_query()
+                + """
+                WHERE s.portfolio_id=? AND s.account_id=? AND s.submitted_at>=? AND s.submitted_at<?
+                ORDER BY s.submitted_at, s.id
+                """,
+                (portfolio_id, account_id, _iso(start), _iso(stop)),
+            ).fetchall()
+            items = [self._subscription_data(connection, row) for row in rows]
+        fields = (
+            "requested_amount",
+            "pending_external_amount",
+            "confirmed_unbooked_amount",
+            "booked_amount",
+            "budget_occupied",
+            "cancelled_amount",
+            "refunded_amount",
+            "fee",
+        )
+        totals = {
+            field: format(sum((Decimal(item[field]) for item in items), Decimal(0)), ".2f")
+            for field in fields
+        }
+        return {
+            "week_start": week_start.isoformat(),
+            "week_end": (stop.date() - timedelta(days=1)).isoformat(),
+            "items": items,
+            "totals": totals,
+        }
 
     def summary(
         self,
@@ -1923,7 +2090,8 @@ class SubscriptionService:
         with self._connect() as connection:
             confirmation = self._external_transaction_context(connection, confirmation_id)
             amounts = self._external_transaction_amounts(confirmation)
-            plan_linked_minor = int(amounts["gross_minor"])
+            gross_minor = int(amounts["gross_minor"])
+            linked_minor = gross_minor if confirmation["weekly_plan_id"] else None
             if confirmation["transaction_draft_id"] is not None:
                 existing = self._ledger.get_transaction_draft(
                     str(confirmation["transaction_draft_id"])
@@ -1940,34 +2108,37 @@ class SubscriptionService:
                     "reused": True,
                     "warnings": ["原交易草稿已存在; 不会创建第二份可提交草稿。"],
                     "confirmation_id": confirmation_id,
-                    "gross_amount": _money(plan_linked_minor),
+                    "gross_amount": _money(gross_minor),
                     "confirmed_amount": _money(int(amounts["confirmed_minor"])),
                     "fee": _money(int(amounts["fee_minor"])),
-                    "plan_linked_amount": _money(plan_linked_minor),
+                    "plan_linked_amount": (
+                        _money(linked_minor) if linked_minor is not None else None
+                    ),
                     "business_effect": "DRAFT_ONLY_NO_HOLDING_CHANGE",
                 }
-            planned, executed, _ = self._plan_capacity(
-                connection,
-                plan_id=str(confirmation["weekly_plan_id"]),
-                instrument_id=str(confirmation["instrument_id"]),
-            )
-            if plan_linked_minor > planned - executed:
-                raise LedgerError(
-                    "SUBSCRIPTION_CONFIRMATION_EXCEEDS_PLAN_REMAINING",
-                    "The confirmed cash amount exceeds the remaining frozen plan amount.",
-                    http_status=409,
-                    details={
-                        "confirmed_cash_amount": _money(plan_linked_minor),
-                        "remaining_plan_amount": _money(max(planned - executed, 0)),
-                    },
+            if confirmation["weekly_plan_id"] is not None:
+                planned, executed, _ = self._plan_capacity(
+                    connection,
+                    plan_id=str(confirmation["weekly_plan_id"]),
+                    instrument_id=str(confirmation["instrument_id"]),
                 )
+                if gross_minor > planned - executed:
+                    raise LedgerError(
+                        "SUBSCRIPTION_CONFIRMATION_EXCEEDS_PLAN_REMAINING",
+                        "The confirmed cash amount exceeds the remaining frozen plan amount.",
+                        http_status=409,
+                        details={
+                            "confirmed_cash_amount": _money(gross_minor),
+                            "remaining_plan_amount": _money(max(planned - executed, 0)),
+                        },
+                    )
             draft_result = self._ledger.create_transaction_draft(
                 portfolio_id=str(confirmation["portfolio_id"]),
                 account_id=str(confirmation["account_id"]),
                 instrument_code=str(confirmation["instrument_code"]),
                 side="BUY",
                 trade_date_value=str(confirmation["nav_date"]),
-                amount=_money(plan_linked_minor),
+                amount=_money(gross_minor),
                 nav=_decimal(int(confirmation["nav_micros"]), NAV_SCALE, 6),
                 shares=_decimal(
                     int(confirmation["confirmed_shares_micros"]), SHARE_SCALE, 6
@@ -1992,7 +2163,7 @@ class SubscriptionService:
         draft_id = str(draft_result["draft"]["id"])
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            connection.execute(
+            bound = connection.execute(
                 """
                 INSERT INTO subscription_confirmation_transaction_links (
                     confirmation_id, transaction_draft_id, transaction_id,
@@ -2001,31 +2172,37 @@ class SubscriptionService:
                 ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, NULL)
                 ON CONFLICT(confirmation_id) DO UPDATE SET
                     transaction_draft_id=excluded.transaction_draft_id,
-                    transaction_id=NULL,
                     plan_linked_amount_minor=excluded.plan_linked_amount_minor,
                     gross_amount_minor=excluded.gross_amount_minor,
                     confirmed_amount_minor=excluded.confirmed_amount_minor,
                     fee_minor=excluded.fee_minor
+                WHERE transaction_id IS NULL AND transaction_draft_id=excluded.transaction_draft_id
                 """,
                 (
                     confirmation_id,
                     draft_id,
-                    plan_linked_minor,
-                    plan_linked_minor,
+                    linked_minor,
+                    gross_minor,
                     int(amounts["confirmed_minor"]),
                     int(amounts["fee_minor"]),
                     _iso(self._now()),
                 ),
             )
+            if bound.rowcount != 1:
+                raise LedgerError(
+                    "CONFIRMATION_TRANSACTION_DRAFT_EXISTS",
+                    "已有其他草稿或入账记录关联该确认。",
+                    http_status=409,
+                )
             connection.commit()
         return {
             **draft_result,
             "confirmation_id": confirmation_id,
-            "gross_amount": _money(plan_linked_minor),
+            "gross_amount": _money(gross_minor),
             "confirmed_amount": _money(int(amounts["confirmed_minor"])),
             "fee": _money(int(amounts["fee_minor"])),
             "gross_difference": _money(int(amounts["difference_minor"])),
-            "plan_linked_amount": _money(plan_linked_minor),
+            "plan_linked_amount": _money(linked_minor) if linked_minor is not None else None,
             "business_effect": "DRAFT_ONLY_NO_HOLDING_CHANGE",
         }
 
@@ -2235,7 +2412,7 @@ class SubscriptionService:
                   AND transaction_id IS NULL
                 """,
                 (
-                    gross_minor,
+                    gross_minor if context["weekly_plan_id"] else None,
                     gross_minor,
                     int(amounts["confirmed_minor"]),
                     int(amounts["fee_minor"]),
@@ -2287,7 +2464,7 @@ class SubscriptionService:
                 "gross_amount": _money(gross_minor),
                 "confirmed_amount": _money(int(amounts["confirmed_minor"])),
                 "fee": _money(int(amounts["fee_minor"])),
-                "plan_linked_amount": _money(gross_minor),
+                "plan_linked_amount": _money(gross_minor) if context["weekly_plan_id"] else None,
                 "business_facts_created": False,
                 "warnings": [],
             }
@@ -2325,9 +2502,9 @@ class SubscriptionService:
             current_payload = self._transaction_payload_from_row(draft)
             desired_hash = transaction_draft_payload_hash(desired_payload)
             current_hash = transaction_draft_payload_hash(current_payload)
+            expected_linked = gross_minor if context["weekly_plan_id"] else None
             link_matches = (
-                context["plan_linked_amount_minor"] is not None
-                and int(context["plan_linked_amount_minor"]) == gross_minor
+                context["plan_linked_amount_minor"] == expected_linked
                 and context["gross_amount_minor"] is not None
                 and int(context["gross_amount_minor"]) == gross_minor
                 and context["linked_confirmed_minor"] is not None
@@ -2360,19 +2537,20 @@ class SubscriptionService:
                         ),
                     },
                 )
-            plan_id = str(context["weekly_plan_id"])
+            plan_id = context["weekly_plan_id"]
             linked_amount = _money(gross_minor)
-            planned, executed, _ = self._plan_capacity(
-                connection,
-                plan_id=plan_id,
-                instrument_id=str(context["instrument_id"]),
-            )
-            if gross_minor > planned - executed:
-                raise LedgerError(
-                    "SUBSCRIPTION_CONFIRMATION_EXCEEDS_PLAN_REMAINING",
-                    "The frozen plan no longer has enough remaining cash capacity.",
-                    http_status=409,
+            if plan_id is not None:
+                planned, executed, _ = self._plan_capacity(
+                    connection,
+                    plan_id=plan_id,
+                    instrument_id=str(context["instrument_id"]),
                 )
+                if gross_minor > planned - executed:
+                    raise LedgerError(
+                        "SUBSCRIPTION_CONFIRMATION_EXCEEDS_PLAN_REMAINING",
+                        "The frozen plan no longer has enough remaining cash capacity.",
+                        http_status=409,
+                    )
         transaction_result = self._ledger.commit_transaction_draft(
             draft_id=draft_id,
             confirmation_token=confirmation_token,
@@ -2380,17 +2558,19 @@ class SubscriptionService:
             allow_external_subscription=True,
         )
         transaction_id = str(transaction_result["transaction"]["id"])
-        try:
-            plan = self._planning.link_transaction(
-                plan_id=plan_id,
-                transaction_id=transaction_id,
-                confirmed_by=confirmed_by,
-                linked_amount=linked_amount,
-            )
-        except LedgerError as exc:
-            if exc.code != "PLAN_TRANSACTION_ALREADY_LINKED":
-                raise
-            plan = self._planning.get(plan_id=plan_id)
+        plan = None
+        if plan_id is not None:
+            try:
+                plan = self._planning.link_transaction(
+                    plan_id=plan_id,
+                    transaction_id=transaction_id,
+                    confirmed_by=confirmed_by,
+                    linked_amount=linked_amount,
+                )
+            except LedgerError as exc:
+                if exc.code != "PLAN_TRANSACTION_ALREADY_LINKED":
+                    raise
+                plan = self._planning.get(plan_id=plan_id)
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             connection.execute(
@@ -2415,7 +2595,7 @@ class SubscriptionService:
                     "gross_amount": _money(gross_minor),
                     "confirmed_amount": _money(int(amounts["confirmed_minor"])),
                     "fee": _money(int(amounts["fee_minor"])),
-                    "plan_linked_amount": linked_amount,
+                    "plan_linked_amount": linked_amount if plan_id else None,
                 },
             )
             connection.commit()
