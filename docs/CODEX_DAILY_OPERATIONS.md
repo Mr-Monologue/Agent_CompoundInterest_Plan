@@ -266,6 +266,16 @@ Codex 先在私人目录整理当次取证，再运行
 
 #### 建议执行跟踪与对照复盘
 
+四类日常问题从项目目录运行 `investor-assistant research-brief --personal --question "用户问题"`。
+支持“看看我的投资”“本周怎么投”“我已经买了”“这次建议执行得怎样”及其后续说明。
+Codex 将其他等义表达交给相应入口。每个视图都只读。新的账户证据按原流程核对后另行关联。
+私人包的 `regular_weekly_budget_cny` 保存已约定的常规预算；`application_weeks` 以周一日期
+索引相对路径。对应原周证据包含 `week`、带时区的 `checked_at`、`source`、是否完整的
+`complete`、原单列表 `orders` 及单列的有效待扣 `scheduled_cny`（未知用 null）。
+核实的退款或撤销释放额使用 `released_cny`、`settlement_source`。覆盖截至取证时刻。
+恢复后核验私有 `core_identity` 的 portfolio_id 和 account_id，回读 Core 同一申请周，
+按完整外部单号核对交集；身份或金额冲突时保留待核，禁止将两个来源的汇总直接相加。
+
 用户问“这次建议执行得怎样”时，Codex 从项目运行
 `investor-assistant research-brief --personal`。用 `--details` 查金额差的依据和缺项。
 普通查询只读。有新建议、用户明确表态或原订单证据时，才在私人目录保存相应事实。

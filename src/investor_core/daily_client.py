@@ -576,6 +576,7 @@ def main() -> None:
     brief.add_argument("--previous", type=Path, help="Compare with a saved personal brief")
     brief.add_argument("--batch-only", action="store_true")
     brief.add_argument("--details", action="store_true", help="Show the full personal brief")
+    brief.add_argument("--question", help="Answer a daily investment, budget, order or review")
     recording = brief.add_mutually_exclusive_group()
     recording.add_argument("--record-advice", type=Path, metavar="PROPOSAL",
                        help="Save a prospective personal recommendation and its alternatives")
@@ -675,13 +676,26 @@ def main() -> None:
                 from investor_core.personal_advice import record_advice
                 from investor_core.personal_execution import track_advice
 
-                if args.quotes or args.previous or args.batch_only or args.details:
+                if args.quotes or args.previous or args.batch_only or args.details or args.question:
                     parser.error("Archive evidence separately from a query")
                 result = (record_advice(packet, args.record_advice) if args.record_advice
                           else track_advice(packet, args.track_advice))
             else:
                 result = run(packet, args.end, args.quotes, args.batch_only, args.previous)
-                if args.details and not args.batch_only:
+                if args.question or (
+                    not args.details and not args.batch_only and result.get("advice_execution")
+                ):
+                    from investor_core.personal_daily import answer
+
+                    if args.batch_only:
+                        parser.error("--question requires the full personal brief")
+                    client = DailyClient(args.core_url, portfolio_id=args.portfolio,
+                                         account_id=args.account)
+                    try:
+                        result = answer(packet, result, client, args.question or "看看我的投资")
+                    finally:
+                        client.close()
+                elif args.details and not args.batch_only:
                     result["display_text"] = result["full_text"]
         except (OSError, ValueError, KeyError, ArithmeticError, TypeError) as exc:
             parser.exit(2, f"Invalid personal evidence: {exc}\n")
@@ -691,7 +705,7 @@ def main() -> None:
         )
         return
     if args.command == "research-brief" and any(
-        (args.details, args.record_advice, args.track_advice)
+        (args.details, args.record_advice, args.track_advice, args.question)
     ):
         parser.error("Personal advice options require --personal")
     if args.command == "research-brief":

@@ -257,7 +257,9 @@ def _actual(
                 "source": link["source"],
             }
         )
-        if status != "买入成功":
+        if status != "买入成功" and not (
+            status == "部分确认" and order.get("confirmation_evidence")
+        ):
             settlement = scope.get("returned_orders", {}).get(ref, {})
             if (
                 status in {"交易失败", "交易关闭", "已撤销", "已退款"}
@@ -272,6 +274,8 @@ def _actual(
                 gaps.append(code + " 待核最终回执或退款")
             continue
         verify_receipt(order, records, directory)
+        if status == "部分确认":
+            gaps.append(code + " 原申请仅部分确认, 剩余付款待核")
         facts[-1].update(
             confirmed_on=order["confirmed_on"],
             nav_date=order["nav_date"],
@@ -384,6 +388,9 @@ def reviews(packet: Path, config: Json, quotes: Json, end: date) -> list[Json]:
         actual = _actual(root, advice, decisions, links, evidence, series, end, events)
         preferred = terms["preferred"]
         base = candidates[preferred]["value_cny"]
+        reassessment = evidence.get("reassessment")
+        if reassessment:
+            _required(reassessment, "source", "finding", "conclusion")
         result.append(
             {
                 "version": key,
@@ -393,6 +400,10 @@ def reviews(packet: Path, config: Json, quotes: Json, end: date) -> list[Json]:
                 "source": str(path),
                 "outcome_source": outcome,
                 "preferred": preferred,
+                "allocations": terms["candidates"],
+                "reason": terms["reason"],
+                "reconsider_if": terms["reconsider_if"],
+                "reassessment": reassessment,
                 "comparison_cny": terms["comparison_cny"],
                 "valuation_on": terms.get("valuation_rules", {}).get("valuation_on"),
                 "decisions": decisions,
@@ -411,10 +422,12 @@ def reviews(packet: Path, config: Json, quotes: Json, end: date) -> list[Json]:
 
 def review_text(row: Json, details: bool = False) -> str:
     actual = row["actual"]
-    choices = sorted(row["decisions"].values(), key=lambda d: _time(d["event"]["observed_at"]))
+    choices = sorted(
+        row["decisions"], key=lambda k: _time(row["decisions"][k]["event"]["observed_at"])
+    )
     latest = "尚无用户决定"
     if choices:
-        last = choices[-1]["event"]
+        last = row["decisions"][choices[-1]]["event"]
         latest = ("事后说明 / " if last.get("timing") == "reported_after_order" else "") + last[
             "statement"
         ]
@@ -430,6 +443,45 @@ def review_text(row: Json, details: bool = False) -> str:
     for name, diff in row["preferred_minus_alternative_cny"].items():
         lines.append(f"假设首选相对“{name}”" + ("待核。" if diff is None else f"{diff} 元。"))
     if details:
+        if choices and last["choice"] == "candidate":
+            chosen = last["candidate"]
+            lines.append(
+                f"用户选择“{chosen}”, "
+                + ("与首选一致。" if chosen == row["preferred"] else "采用了备选。")
+            )
+            for code, target in row["allocations"][chosen].items():
+                if code != "cash":
+                    applied = sum(
+                        (
+                            _amount(f["amount_cny"])
+                            for f in actual["orders"]
+                            if f["code"] == code and f["decision"] == choices[-1]
+                        ),
+                        Decimal(0),
+                    )
+                    lines.append(
+                        f"{code} 该决定下已关联申请 {money(applied)} 元, "
+                        f"方案 {target} 元。申请与最终确认分开核对。"
+                    )
+        elif choices:
+            lines.append("按用户原话复核调整或放弃的部分, 仅凭已关联订单不能推断完整执行。")
+        else:
+            lines.append("执行一致性待用户选择及真实订单。")
+        lines.append("事前理由 / " + row["reason"])
+        assessment = row["reassessment"]
+        lines.append(
+            (
+                "原判断复核 / "
+                + assessment["conclusion"]
+                + "。"
+                + assessment["finding"]
+                + " ("
+                + assessment["source"]
+                + ")"
+            )
+            if assessment
+            else "原判断复核 / 尚无已核新证据。改变条件为" + row["reconsider_if"]
+        )
         for name, scenario in [("实际执行", actual), *row["candidates"].items()]:
             value = scenario["value_cny"]
             note = "、".join(scenario["gaps"]) if value is None else f"含留存共 {value} 元"
@@ -446,4 +498,4 @@ def review_state(row: Json) -> tuple[object, ...]:
             for code, leg in scenario.get("legs", {}).items()
         }
         candidates[name] = {**scenario, "legs": legs}
-    return row["version"], set(row["decisions"]), row["actual"], candidates
+    return row["version"], set(row["decisions"]), row["actual"], candidates, row.get("reassessment")
