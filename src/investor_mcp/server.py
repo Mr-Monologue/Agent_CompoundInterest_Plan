@@ -2733,6 +2733,7 @@ async def external_subscription_draft_create(
     source: Literal["USER_REPORTED", "PLATFORM_RECEIPT"] = "USER_REPORTED",
     portfolio_id: str = "",
     account_id: str = "",
+    reconcile_subscription_id: str = "",
 ) -> dict[str, Any]:
     """Draft a user-reported external fund subscription; never place an order."""
     resolved_portfolio_id, resolved_account_id, error = await resolve_investment_context(
@@ -2746,7 +2747,12 @@ async def external_subscription_draft_create(
         payload={
             "portfolio_id": resolved_portfolio_id,
             "account_id": resolved_account_id,
-            "weekly_plan_id": weekly_plan_id,
+            "weekly_plan_id": weekly_plan_id or None,
+            **(
+                {"reconcile_subscription_id": reconcile_subscription_id}
+                if reconcile_subscription_id
+                else {}
+            ),
             "instrument_code": instrument_code,
             "requested_amount": requested_amount,
             "submitted_at": submitted_at,
@@ -2795,6 +2801,7 @@ async def external_subscription_confirmation_draft_create(
     fee: str = "0",
     refunded_amount: str = "0",
     external_reference: str = "",
+    order_reference: str = "",
 ) -> dict[str, Any]:
     """Draft one platform-confirmed fund share fact; holding remains unchanged."""
     return await core_request(
@@ -2811,6 +2818,7 @@ async def external_subscription_confirmation_draft_create(
             "fee": fee,
             "refunded_amount": refunded_amount,
             "external_reference": external_reference or None,
+            **({"order_reference": order_reference} if order_reference else {}),
             "idempotency_key": idempotency_key,
             "actor_ref": get_settings().mcp_actor_ref,
         },
