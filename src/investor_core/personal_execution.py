@@ -147,7 +147,10 @@ def _candidate(advice: Json, name: str, evidence: Json, quotes: Json, end: date)
     gaps = list(advice["candidate_limits"][name])
     rules = terms.get("valuation_rules")
     if not rules or rules["valuation_on"] > end.isoformat():
-        return {"value_cny": None, "gaps": [*gaps, "缺事前计算约定或尚未到共同估值日"]}
+        return {
+            "value_cny": None,
+            "gaps": [*gaps, "尚未到约定估值日" if rules else "缺事前计算约定"],
+        }
     weights = terms["candidates"][name]
     total = _amount(weights["cash"])
     legs: Json = {}
@@ -294,7 +297,7 @@ def _actual(
     if not decisions:
         gaps.append("尚无用户决定")
     if not day or day > end.isoformat():
-        gaps.append("缺事前计算约定或尚未到共同估值日")
+        gaps.append("尚未到约定估值日" if day else "缺事前计算约定")
     if not (
         scope.get("source")
         and day

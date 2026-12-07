@@ -6,7 +6,7 @@ import hashlib
 import html
 import json
 import re
-from datetime import date
+from datetime import date, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any
@@ -202,7 +202,7 @@ def compare_valuation(current: Json, previous: Json, same_batch: bool) -> Json:
     return comparison
 
 
-def daily_summary(result: Json, previous: Json) -> str:
+def daily_summary(result: Json, previous: Json, *, separate_week: bool = False) -> str:
     detail, total = result["diagnosis"], result["common"]
     delta = result["valuation_comparison"]
     lines = []
@@ -229,6 +229,8 @@ def daily_summary(result: Json, previous: Json) -> str:
         )
         if Decimal(totals["additional"]) == 0:
             lines[-1] += "本周无需追加。"
+    elif separate_week:
+        lines.append(f"上述批次归属 {totals['week'][0]} 开始的申请周。当前周单独核算。")
     else:
         lines.append("当前证据覆盖的申请周已结束。决策前核对新一周订单、渠道和研究依据。")
     return "\n".join(lines)
@@ -368,7 +370,10 @@ def run(
         tracked = reviews(path, packet, quotes, end)
         result["advice_execution"] = tracked
         result["full_text"] = result["display_text"]
-        result["display_text"] = daily_summary(result, prior)
+        monday = (end - timedelta(days=end.weekday())).isoformat()
+        result["display_text"] = daily_summary(
+            result, prior, separate_week=monday in packet.get("application_weeks", {})
+        )
         if tracked:
             result["full_text"] += "\n\n建议执行与对照复盘\n" + "\n".join(
                 review_text(row, details=True) for row in tracked

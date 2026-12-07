@@ -78,7 +78,7 @@ def account_week(client: DailyClient, packet: Json, start: str) -> Json:
             raise AssistantError("Core 返回的申请周或订单清单待核")
         return {"connected": True, "status": "Core 已回读匹配账户与申请周", "week": response}
     except AssistantError as exc:
-        return {"connected": False, "status": str(exc)}
+        return {"connected": False, "status": "账户未连接, 使用私人证据。" + str(exc)}
 
 
 def remaining(week: Json, account: Json, advice: list[Json]) -> None:
@@ -161,7 +161,7 @@ def answer(packet_path: Path, result: Json, client: DailyClient, question: str) 
             else "当周订单或有效待扣未核齐, 可安排余额待核。"
         )
         if week["checked_at"]:
-            lines.append(f"订单覆盖至 {week['checked_at']}, 来源 {week['source']}。")
+            lines.append(f"订单覆盖至 {week['checked_at']}, 来源 {week['source'].rstrip('。')}。")
         current = [a for a in result["advice_execution"] if a["week"] == week["week"]]
         if current:
             terms = load(Path(current[-1]["source"]))["terms"]
