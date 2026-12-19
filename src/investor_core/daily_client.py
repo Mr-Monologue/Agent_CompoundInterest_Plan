@@ -746,9 +746,9 @@ def main() -> None:
                     client = DailyClient(args.core_url, portfolio_id=args.portfolio,
                                          account_id=args.account)
                     try:
-                        result = answer(packet, result, client, question or "看看我的投资")
-                        if (question.startswith(("这周有什么", "看一下这周",
-                                                 "本周我还能","本周怎么投"))
+                        screen = None
+                        if (question.startswith(("这周有什么", "看一下这周", "看看我的投资",
+                                                 "本周我还能","本周怎么投", "本周完整投资建议"))
                                 and load(packet).get("discovery")
                                 and (not args.quotes or "screen" in load(args.quotes))):
                             from investor_core.personal_opportunity import scan
@@ -757,11 +757,15 @@ def main() -> None:
                                 screen = scan(packet, args.end, args.quotes, None)
                             except (OSError, KeyError, ValueError, ArithmeticError) as exc:
                                 result["screen_gap"] = str(exc)
-                                heading = "公开比较缺项, 仅回读已存建议及账户证据。"
-                            else:
-                                result["screen"] = screen
-                                heading = screen["weekly_text"]
-                            result["display_text"] = heading+"\n"+result["display_text"]
+                        result = answer(packet, result, client, question or "看看我的投资", screen)
+                        if screen:
+                            from investor_core.personal_weekly import integrate
+
+                            integrate(result, screen)
+                        elif "screen_gap" in result:
+                            result["display_text"] = (
+                                "公开比较缺项, 仅回读账户证据。\n" + result["display_text"]
+                            )
                     finally:
                         client.close()
                 elif args.details and not args.batch_only:
