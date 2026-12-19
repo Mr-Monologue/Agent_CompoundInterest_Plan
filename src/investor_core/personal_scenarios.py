@@ -70,7 +70,10 @@ def _series(panel: Json, months: list[str], code: str) -> list[Decimal]:
 
 def compare_pool(path: Path, end: date, previous: Path | None) -> Json:
     """Replace only the specified sleeve; never infer weights from account screenshots."""
-    panel = load(path)
+    return compare_panel(load(path), end, previous)
+
+
+def compare_panel(panel: Json, end: date, previous: Path | None = None) -> Json:
     _required(panel, "source", "basis", "observed_on", "replace")
     observed = date.fromisoformat(panel["observed_on"])
     if panel["basis"] != "reinvested_monthly_pct" or observed > end:

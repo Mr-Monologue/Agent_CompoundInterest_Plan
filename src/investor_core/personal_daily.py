@@ -60,6 +60,10 @@ def application_snapshot(root: Path, packet: Json, end: date, records: Json) -> 
         "complete": complete,
         "orders": items,
         "scheduled": money(_amount(scheduled)) if scheduled is not None else None,
+        "nasdaq_budget": packet.get("weekly_nasdaq_cny"),
+        "nasdaq_scheduled": facts.get(
+            "nasdaq_scheduled_cny", 0 if scheduled is not None and not _amount(scheduled) else None
+        ),
     }
 
 
@@ -83,6 +87,7 @@ def account_week(client: DailyClient, packet: Json, start: str) -> Json:
 
 def remaining(week: Json, account: Json, advice: list[Json]) -> None:
     amounts = {ref: _amount(row["occupied"]) for ref, row in week["orders"].items()}
+    codes = {ref: row["code"] for ref, row in week["orders"].items()}
     conflict = False
     for version in advice:
         if version["week"] != week["week"]:
@@ -108,7 +113,10 @@ def remaining(week: Json, account: Json, advice: list[Json]) -> None:
             or amounts[ref] != used
         ):
             conflict = True
+        if ref in amounts and (codes[ref] != row["instrument_code"] or amounts[ref] != used):
+            conflict = True
         amounts[ref] = used
+        codes[ref] = row["instrument_code"]
     complete = week["complete"] and not conflict
     occupied = sum(amounts.values(), Decimal(0))
     week["occupied"] = money(occupied) if complete else None
@@ -118,9 +126,34 @@ def remaining(week: Json, account: Json, advice: list[Json]) -> None:
         else None
     )
     week["conflict"] = conflict
+    week["remaining_nasdaq_cny"] = None
+    if (
+        week["remaining"] is not None
+        and week.get("nasdaq_budget") is not None
+        and week.get("nasdaq_scheduled") is not None
+    ):
+        reserved = _amount(week["nasdaq_scheduled"])
+        if reserved > _amount(week["scheduled"]):
+            raise ValueError("Nasdaq schedule exceeds total")
+        used = sum((v for k, v in amounts.items() if codes[k] in ("040046", "016452")), Decimal(0))
+        week["remaining_nasdaq_cny"] = money(
+            min(
+                _amount(week["remaining"]),
+                max(Decimal(0), _amount(week["nasdaq_budget"]) - reserved - used),
+            )
+        )
 
 
 def answer(packet_path: Path, result: Json, client: DailyClient, question: str) -> Json:
+    for start, canonical in [
+        ("看一下这周", "看看我的投资"),
+        ("这周有什么", "看看我的投资"),
+        ("本周我还能", "本周怎么投"),
+        ("我提交了", "我已经买了"),
+        ("这周决定不买", "我已经买了"),
+    ]:
+        if question.startswith(start):
+            question = canonical
     packet = load(packet_path)
     records = load(packet_path.parent / packet["orders"])
     end = date.fromisoformat(result["end"])
@@ -132,6 +165,9 @@ def answer(packet_path: Path, result: Json, client: DailyClient, question: str) 
     )
     remaining(week, account, result["advice_execution"])
     agenda = review_agenda(result["advice_execution"], end)
+    active = {a["version"] for a in agenda}
+    current = [a for a in result["advice_execution"]
+               if a["version"] in active and a["week"]==week["week"]]
     lines = [
         f"本机入口已运行。{account['status']}。",
         f"持仓截图 {result['diagnosis']['snapshot_at']}, 仅覆盖截图可见产品。",
@@ -163,9 +199,29 @@ def answer(packet_path: Path, result: Json, client: DailyClient, question: str) 
         )
         if week["checked_at"]:
             lines.append(f"订单覆盖至 {week['checked_at']}, 来源 {week['source'].rstrip('。')}。")
-        current = [a for a in result["advice_execution"] if a["week"] == week["week"]]
+        if week["remaining_nasdaq_cny"] is not None:
+            lines.append(
+                f"040046 和 016452 共用余量 {week['remaining_nasdaq_cny']} 元, "
+                "已含在周余额中, 渠道可买额另核。"
+            )
         if current:
-            terms = load(Path(current[-1]["source"]))["terms"]
+            recommendation = load(Path(current[-1]["source"]))
+            terms = recommendation["terms"]
+            limits = recommendation["candidate_limits"][terms["preferred"]]
+            if (
+                week["remaining"] is None
+                or _amount(week["remaining"]) != _amount(terms["comparison_cny"])
+                or any(a["decisions"] or a["actual"]["orders"] for a in current)
+            ):
+                lines.append("执行状态已变化或余额待核, 旧金额仅供追溯, 不重复分配。")
+            elif limits or any(
+                entry.get("apply_at", "")[:10] < str(end)
+                for entry in terms.get("valuation_rules", {}).get("entries", {}).values()
+            ):
+                lines.append(
+                    "本人受理时间、额度、起购或含费报价未核齐, 当前可确认执行 0 元。"
+                    "保留现金至核清, 不视为已选择。"
+                )
             lines.append(f"事前建议 {current[-1]['issued_at']}, 首选“{terms['preferred']}”。")
             for name, weights in terms["candidates"].items():
                 lines.append(
@@ -180,6 +236,10 @@ def answer(packet_path: Path, result: Json, client: DailyClient, question: str) 
         else:
             lines.append("当周尚无正式建议版本。")
     elif question.startswith("我已经买了"):
+        for advice in current:
+            lines.append(review_text(advice))
+        if not any(a["decisions"] for a in current):
+            lines.append("没有已关联的决定。无订单不能推定选择不买, 查询不会登记选择。")
         lines.append(
             f"{week['week'][0]} 申请周已核对 {len(week['orders'])} 笔带完整单号的私人申请。"
         )

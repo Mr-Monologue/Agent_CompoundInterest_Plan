@@ -258,6 +258,27 @@ def test_cli_confirmed_execution_and_equal_principal_comparison(setup):
     assert earlier["actual_minus_preferred_cny"] is None
 
 
+def test_late_endpoint_and_loss_do_not_override_reason(setup):
+    _, packet, _, *_ = setup
+    outcome, config, file = prepare_outcome(setup)
+    quote = outcome["quotes"][CODE]
+    quote["observations"].pop()
+    outcome["reassessment"] = {
+        "finding": "unchanged terms",
+        "source": "separate disclosure",
+        "conclusion": "未触发反证, 维持原安排",
+    }
+    write(file, outcome)
+    end = date(2025, 5, 12)
+    assert reviews(packet, config, {}, end)[0]["actual_minus_preferred_cny"] is None
+    late = {CODE: dict(quote, observations=[{"date": DAY, "nav": "0.9"}])}
+    (row,) = reviews(packet, config, late, end)
+    assert row["preferred_minus_alternative_cny"] == {"hold": "-6.54"}
+    assert row["reassessment"]["conclusion"] == "未触发反证, 维持原安排"
+    late[CODE]["observations"].append({"date": WEEK[0], "nav": "2"})
+    assert reviews(packet, config, late, end)[0]["actual_minus_preferred_cny"] is None
+
+
 def test_version_binding_and_conflicting_reuse(setup):
     root, packet, cli, clock, original, terms, link, _ = setup
     terms["preferred"] = "hold"

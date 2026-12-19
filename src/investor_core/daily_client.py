@@ -678,6 +678,12 @@ def main() -> None:
 
         try:
             packet = personal_packet_path(args.personal)
+            from investor_core.personal_brief import load
+
+            question = args.question or ""
+            auto_scan = not args.fund and load(packet).get("discovery") and question.startswith(
+                ("今天有什么值得关注", "有没有我没提过", "有什么值得关注", "发现机会", "发现风险")
+            )
             if args.record_advice or args.track_advice:
                 from investor_core.personal_advice import record_advice
                 from investor_core.personal_execution import track_advice
@@ -686,26 +692,43 @@ def main() -> None:
                     parser.error("Archive evidence separately from a query")
                 result = (record_advice(packet, args.record_advice) if args.record_advice
                           else track_advice(packet, args.track_advice))
+            elif auto_scan:
+                from investor_core.personal_opportunity import scan
+
+                if args.batch_only or args.start:
+                    parser.error("Discovery uses the configured comparison interval")
+                result = scan(packet, args.end, args.quotes, args.previous)
             elif args.question and args.question.startswith(("候选对比", "换一个基金会怎样")):
-                from investor_core.personal_brief import load
                 from investor_core.personal_scenarios import compare_pool
 
                 if args.batch_only or args.quotes or args.fund or args.start:
                     parser.error("Monthly study uses only its fixed return panel")
-                study = load(packet).get("monthly_study")
-                if not study:
+                panel_path = load(packet).get("monthly_study")
+                if not panel_path:
                     parser.error("缺少含分红月收益及假设组合, 暂不比较候选。")
-                result = compare_pool(packet.parent / study, args.end, args.previous)
+                result = compare_pool(packet.parent / panel_path, args.end, args.previous)
             elif args.question and args.question.startswith(
-                ("有什么值得关注", "发现机会", "发现风险", "现在需要复盘什么", "哪些建议到期")
+                ("有什么值得关注", "发现机会", "发现风险",
+                 "现在需要复盘什么", "哪些建议到期", "这次复盘改变")
             ):
                 from investor_core.personal_discovery import discover
                 from investor_core.personal_execution import due_reviews
 
                 if args.batch_only:
                     parser.error("Discovery and review are not a batch valuation")
-                if args.question.startswith(("现在需要复盘什么", "哪些建议到期")):
+                if args.question.startswith(("现在需要复盘什么", "哪些建议到期","这次复盘改变")):
                     result = due_reviews(packet, args.end, args.quotes)
+                    if question.startswith("这次复盘改变"):
+                        assessed = [r for r in result["review_agenda"]
+                                    if r["status"] != "未到期" and r["reassessment"]]
+                        if assessed:
+                            last = max(assessed, key=lambda r: r["review_on"])
+                            review = last["reassessment"]
+                            result["display_text"] = "\n".join([
+                                review.get("next") or last["reconsider_if"],
+                                review["conclusion"], review["finding"], review["source"],
+                                "实际执行差额与假设差额见到期复盘。未改变策略或提交交易。",
+                            ])
                 else:
                     result = discover(
                         packet, args.end, args.start, args.fund, args.quotes, args.previous,
@@ -723,7 +746,22 @@ def main() -> None:
                     client = DailyClient(args.core_url, portfolio_id=args.portfolio,
                                          account_id=args.account)
                     try:
-                        result = answer(packet, result, client, args.question or "看看我的投资")
+                        result = answer(packet, result, client, question or "看看我的投资")
+                        if (question.startswith(("这周有什么", "看一下这周",
+                                                 "本周我还能","本周怎么投"))
+                                and load(packet).get("discovery")
+                                and (not args.quotes or "screen" in load(args.quotes))):
+                            from investor_core.personal_opportunity import scan
+
+                            try:
+                                screen = scan(packet, args.end, args.quotes, None)
+                            except (OSError, KeyError, ValueError, ArithmeticError) as exc:
+                                result["screen_gap"] = str(exc)
+                                heading = "公开比较缺项, 仅回读已存建议及账户证据。"
+                            else:
+                                result["screen"] = screen
+                                heading = screen["weekly_text"]
+                            result["display_text"] = heading+"\n"+result["display_text"]
                     finally:
                         client.close()
                 elif args.details and not args.batch_only:
@@ -1024,4 +1062,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    # Keep AssistantError identical to the class used by the personal adapters.
+    from investor_core.daily_client import main as entrypoint
+
+    entrypoint()

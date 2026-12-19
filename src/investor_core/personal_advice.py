@@ -93,6 +93,7 @@ def record_advice(packet: Path, proposal: Path) -> Json:
         fact = research["observation"]
         if (
             version_key(fact) != research["observation_id"]
+            or fact.get("finding", research["finding"]) != research["finding"]
             or date.fromisoformat(fact["window"][1]) > observed_on
             or any(
                 day < fact["window"][0] or day > fact["window"][1]
@@ -105,6 +106,33 @@ def record_advice(packet: Path, proposal: Path) -> Json:
     if not 0 < capital <= budget:
         raise ValueError("Comparison principal must fit the weekly budget")
     occupied = orders["occupied_cny"]
+    private = load(packet)
+    if start.isoformat() in private.get("application_weeks", {}):
+        from investor_core.personal_daily import application_snapshot, remaining
+
+        week = application_snapshot(
+            packet.parent,
+            private,
+            start if now.date() < start else now.date(),
+            {"budget_cny": budget},
+        )
+        remaining(week, {}, [])
+        if (
+            week["remaining"] is None
+            or occupied is None
+            or week["checked_at"] != orders["checked_at"]
+            or _amount(week["budget"]) != budget
+            or _amount(week["occupied"]) != _amount(occupied)
+            or capital > _amount(week["remaining"])
+        ):
+            raise ValueError("Advice conflicts with current application week or schedule")
+        if week["nasdaq_budget"] is not None:
+            orders_cap = orders.get("remaining_nasdaq_cny")
+            if orders_cap is not None and (
+                week["remaining_nasdaq_cny"] is None
+                or _amount(orders_cap) > _amount(week["remaining_nasdaq_cny"])
+            ):
+                raise ValueError("Shared Nasdaq allocation exceeds remaining budget")
     if occupied is not None:
         used = _amount(occupied)
         if orders_day == now.date() and capital + used > budget:

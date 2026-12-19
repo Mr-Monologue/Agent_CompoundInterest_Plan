@@ -384,6 +384,24 @@ def reviews(packet: Path, config: Json, quotes: Json, end: date) -> list[Json]:
             if any(row.get("through", "") > evidence["observed_on"] for row in coverage):
                 raise ValueError("Outcome claims coverage beyond its observation date")
         series = {**quotes, **evidence.get("quotes", {})}
+        for code, original in evidence.get("quotes", {}).items():
+            fresh = quotes.get(code, {})
+            if not original.get("source") or not fresh.get("source"):
+                continue
+            # A late endpoint may complete a saved series, never replace a disputed NAV.
+            old = {i["date"]: i["nav"] for i in original.get("observations", [])}
+            new = {i["date"]: i["nav"] for i in fresh.get("observations", [])}
+            if any(Decimal(str(old[d])) != Decimal(str(new[d])) for d in old.keys() & new.keys()):
+                series[code] = {}
+            elif (
+                new.keys() - old.keys()
+                and fresh.get("code", code) == original.get("code", code) == code
+            ):
+                series[code] = {
+                    **original,
+                    "observations": [{"date": d, "nav": v} for d, v in {**old, **new}.items()],
+                    "source": {**original["source"], "additional": fresh["source"]},
+                }
         candidates = {n: _candidate(advice, n, evidence, series, end) for n in terms["candidates"]}
         events = evidence.get("events", config.get("events", []))
         if not isinstance(events, list):
@@ -476,6 +494,35 @@ def review_agenda(rows: list[Json], end: date) -> list[Json]:
     return sorted(agenda, key=lambda a: (a["status"] != "待补证", a["review_on"], a["version"]))
 
 
+def cumulative(rows: list[Json], agenda: list[Json]) -> Json:
+    """One comparison per non-overlapping capital interval, never pool alternative names."""
+    due = {a["version"] for a in agenda if a["status"] != "未到期"}
+    last = ""
+    total = Decimal(0)
+    included = []
+    overlap = []
+    missing = []
+    for row in sorted(rows, key=lambda r: r["issued_at"]):
+        key = row["version"]
+        if key not in due:
+            continue
+        delta = row["actual_minus_preferred_cny"]
+        if delta is None or not row["valuation_on"]:
+            missing.append(key)
+        elif row["week"][0] <= last:
+            overlap.append(key)
+        else:
+            last = max(row["week"][1], row["valuation_on"])
+            included.append(key)
+            total += Decimal(delta)
+    return {
+        "included": included,
+        "missing": missing,
+        "overlap": overlap,
+        "actual_minus_preferred_cny": money(total) if included else None,
+    }
+
+
 def agenda_text(agenda: list[Json]) -> list[str]:
     lines = []
     for item in agenda:
@@ -495,9 +542,14 @@ def agenda_text(agenda: list[Json]) -> list[str]:
                 f"{result}。金额检验不能代替原判断复核。"
             )
         if item["gaps"]:
-            lines.append("缺项: " + "; ".join(item["gaps"]) + "。")
+            gaps = list(dict.fromkeys(g.split(": ", 1)[-1] for g in item["gaps"]))
+            lines.append(
+                "缺项: " + "、".join(gaps[:4]) + ("等, 分项见明细" if len(gaps) > 4 else "") + "。"
+            )
         if assessment := item["reassessment"]:
             lines.append(f"上次判断复核: {assessment['conclusion']} ({assessment['source']})。")
+            if assessment.get("next"):
+                lines.append("下次建议 / " + assessment["next"])
     return lines
 
 
@@ -598,6 +650,13 @@ def due_reviews(packet: Path, end: date, replay: Path | None) -> Json:
     rows = reviews(packet, config, quotes, end)
     agenda = review_agenda(rows, end)
     lines = agenda_text(agenda) or ["尚无需跟踪的事前建议。"]
+    totals = cumulative(rows, agenda)
+    lines.insert(
+        0,
+        f"实际减首选累计 {totals['actual_minus_preferred_cny'] or '无法评价'}, "
+        f"可比 {len(totals['included'])} 次, 缺证 {len(totals['missing'])} 次, "
+        f"重叠剔除 {len(totals['overlap'])} 次。备选逐版比较。",
+    )
     due = {a["version"] for a in agenda if a["status"] != "未到期"}
     lines.extend(review_text(row, details=True) for row in rows if row["version"] in due)
     if quotes:
@@ -605,6 +664,7 @@ def due_reviews(packet: Path, end: date, replay: Path | None) -> Json:
     return {
         "end": end.isoformat(),
         "review_agenda": agenda,
+        "cumulative": totals,
         "advice_execution": rows,
         "quotes": quotes,
         "display_text": "\n".join(lines),
