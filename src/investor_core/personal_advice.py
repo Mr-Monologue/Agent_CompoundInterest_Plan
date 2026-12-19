@@ -87,8 +87,20 @@ def record_advice(packet: Path, proposal: Path) -> Json:
     if orders["week"] != terms["week"]:
         raise ValueError("Order evidence belongs to another week")
     orders_day = _observed(orders, now)
-    _observed(research, now)
+    observed_on = _observed(research, now)
     _required(research, "finding")
+    if "observation" in research or "observation_id" in research:
+        fact = research["observation"]
+        if (
+            version_key(fact) != research["observation_id"]
+            or date.fromisoformat(fact["window"][1]) > observed_on
+            or any(
+                day < fact["window"][0] or day > fact["window"][1]
+                for series in fact["paths"].values()
+                for day in series
+            )
+        ):
+            raise ValueError("Discovery changed or was not known at recommendation time")
     capital, budget = _amount(terms["comparison_cny"]), _amount(terms["budget_cny"])
     if not 0 < capital <= budget:
         raise ValueError("Comparison principal must fit the weekly budget")
@@ -113,6 +125,17 @@ def record_advice(packet: Path, proposal: Path) -> Json:
     candidates = terms["candidates"]
     if len(candidates) < 2 or terms["preferred"] not in candidates:
         raise ValueError("Select a recommendation among at least two recorded alternatives")
+    # Only an explicitly predeclared comparison may be judged against a hurdle.
+    if "outcome_test" in terms:
+        test = terms["outcome_test"]
+        _required(test, "alternative")
+        if (
+            test["alternative"] not in candidates
+            or test["alternative"] == terms["preferred"]
+            or not terms.get("valuation_rules")
+        ):
+            raise ValueError("Outcome test needs a distinct candidate and a fixed endpoint")
+        _amount(test["minimum_edge_cny"])
     limitations = {}
     for name, weights in candidates.items():
         if "cash" not in weights or sum(_amount(v) for v in weights.values()) != capital:
@@ -178,7 +201,10 @@ def record_advice(packet: Path, proposal: Path) -> Json:
         "comparison_start": stamp,
         "terms": terms,
         "candidate_limits": limitations,
-        "endpoint_rule": "采用各案约定建仓后且不晚于复核日的最后共同净值日。"
-        "等待迟到净值, 缺端点则待核。纳入留存现金、已核分红和约定的费用。",
+        "endpoint_rule": (
+            "只用事前约定估值日。等待迟到净值, 缺端点则待核。纳入留存现金、已核分红和约定的费用。"
+            if rules
+            else "缺事前计算约定, 不事后选取估值日。"
+        ),
     }
     return _receipt(dest, terms, save_once(dest, result))

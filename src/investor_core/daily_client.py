@@ -587,6 +587,7 @@ def main() -> None:
     brief.add_argument("--end", type=date.fromisoformat,
                        default=datetime.now(ZoneInfo("Asia/Shanghai")).date())
     brief.add_argument("--fund", action="append", default=[])
+    brief.add_argument("--compare-to", help="Explicit holding for a discovery comparison")
     brief.add_argument("--collect-product-pages", type=Path,
                        help="Collect official product pages into a private directory; no Core")
     brief.add_argument("--disclosure-text", action="append", type=Path, default=[],
@@ -667,6 +668,11 @@ def main() -> None:
     flow.add_argument("--parent", default="")
     args = parser.parse_args()
     result: Any
+    if args.command == "research-brief" and args.compare_to and not (
+        args.personal and args.fund and args.question
+        and args.question.startswith(("有什么值得关注", "发现机会", "发现风险"))
+    ):
+        parser.error("--compare-to needs a personal discovery question and --fund")
     if args.command == "research-brief" and args.personal:
         from investor_core.personal_brief import run
 
@@ -680,6 +686,31 @@ def main() -> None:
                     parser.error("Archive evidence separately from a query")
                 result = (record_advice(packet, args.record_advice) if args.record_advice
                           else track_advice(packet, args.track_advice))
+            elif args.question and args.question.startswith(("候选对比", "换一个基金会怎样")):
+                from investor_core.personal_brief import load
+                from investor_core.personal_scenarios import compare_pool
+
+                if args.batch_only or args.quotes or args.fund or args.start:
+                    parser.error("Monthly study uses only its fixed return panel")
+                study = load(packet).get("monthly_study")
+                if not study:
+                    parser.error("缺少含分红月收益及假设组合, 暂不比较候选。")
+                result = compare_pool(packet.parent / study, args.end, args.previous)
+            elif args.question and args.question.startswith(
+                ("有什么值得关注", "发现机会", "发现风险", "现在需要复盘什么", "哪些建议到期")
+            ):
+                from investor_core.personal_discovery import discover
+                from investor_core.personal_execution import due_reviews
+
+                if args.batch_only:
+                    parser.error("Discovery and review are not a batch valuation")
+                if args.question.startswith(("现在需要复盘什么", "哪些建议到期")):
+                    result = due_reviews(packet, args.end, args.quotes)
+                else:
+                    result = discover(
+                        packet, args.end, args.start, args.fund, args.quotes, args.previous,
+                        args.compare_to,
+                    )
             else:
                 result = run(packet, args.end, args.quotes, args.batch_only, args.previous)
                 if args.question or (

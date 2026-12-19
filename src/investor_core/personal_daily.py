@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 from investor_core.daily_client import AssistantError, DailyClient
 from investor_core.personal_advice import _amount
 from investor_core.personal_brief import Json, load, money, unique
-from investor_core.personal_execution import review_text
+from investor_core.personal_execution import agenda_text, review_agenda, review_text
 
 
 def application_snapshot(root: Path, packet: Json, end: date, records: Json) -> Json:
@@ -131,6 +131,7 @@ def answer(packet_path: Path, result: Json, client: DailyClient, question: str) 
         else {"connected": False, "status": "历史查询, 仅回读当时私人证据"}
     )
     remaining(week, account, result["advice_execution"])
+    agenda = review_agenda(result["advice_execution"], end)
     lines = [
         f"本机入口已运行。{account['status']}。",
         f"持仓截图 {result['diagnosis']['snapshot_at']}, 仅覆盖截图可见产品。",
@@ -193,6 +194,7 @@ def answer(packet_path: Path, result: Json, client: DailyClient, question: str) 
                 f"{o['platform_status']}。私人记录状态为{o.get('posted_status', '待核')}。"
             )
     elif question.startswith("这次建议执行得怎样"):
+        lines.extend(agenda_text(agenda))
         for item in result["diagnosis"]["decision_review"]:
             lines.append(
                 f"原申请周 {item['week'][0]} {item['kind']}。{item['decision']}。"
@@ -203,8 +205,20 @@ def answer(packet_path: Path, result: Json, client: DailyClient, question: str) 
             lines.append("尚无事前版本。")
     else:
         raise ValueError("Unknown personal question")
+    if question.startswith(("看看我的投资", "本周怎么投")):
+        pending = [a for a in agenda if a["status"] == "待补证"]
+        if pending:
+            lines.append(f"有 {len(pending)} 份建议到期未核齐。优先复核:")
+            lines.extend(agenda_text(pending[:1]))
+        completed = [a for a in agenda if a["status"] == "已复核"]
+        if completed:
+            last = completed[-1]
+            lines.append("最近一次完整复盘 / " + last["reason"])
+            lines.extend(agenda_text([last]))
+            lines.append("下次判断仍需核实: " + last["reconsider_if"])
     return {
         **result,
+        "review_agenda": agenda,
         "account": account,
         "application_week": week,
         "display_text": "\n".join(lines),

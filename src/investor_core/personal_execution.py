@@ -405,6 +405,10 @@ def reviews(packet: Path, config: Json, quotes: Json, end: date) -> list[Json]:
                 "preferred": preferred,
                 "allocations": terms["candidates"],
                 "reason": terms["reason"],
+                "tradeoff": terms["tradeoff"],
+                "research": terms["research"],
+                "review_on": terms["review_on"],
+                "outcome_test": terms.get("outcome_test"),
                 "reconsider_if": terms["reconsider_if"],
                 "reassessment": reassessment,
                 "comparison_cny": terms["comparison_cny"],
@@ -421,6 +425,80 @@ def reviews(packet: Path, config: Json, quotes: Json, end: date) -> list[Json]:
             }
         )
     return sorted(result, key=lambda r: (r["issued_at"], r["version"]))
+
+
+def review_agenda(rows: list[Json], end: date) -> list[Json]:
+    """Derive reminders from immutable versions, not the week currently on screen."""
+    replaced = {row.get("previous_version") for row in rows}
+    agenda: list[Json] = []
+    for row in rows:
+        key = row["version"]
+        actual = row["actual"]
+        if key in replaced and not row["decisions"] and not actual["orders"]:
+            continue  # Untaken drafts remain available in the full historical view.
+        due = date.fromisoformat(row["review_on"])
+        gaps: list[str] = []
+        if not row["decisions"]:
+            gaps.append("未取得实际选择, 不能按留存现金处理")
+        if row["actual_minus_preferred_cny"] is None:
+            gaps.extend(g for g in actual["gaps"] if g != "尚无用户决定")
+        for name, candidate in row["candidates"].items():
+            gaps.extend(f"{name}: {g}" for g in candidate["gaps"])
+        if not row["reassessment"]:
+            gaps.append("原判断缺复核证据: " + row["reconsider_if"])
+        status = "未到期" if due > end else ("待补证" if gaps else "已复核")
+        test = row["outcome_test"]
+        check = None
+        if test:
+            delta = row["preferred_minus_alternative_cny"][test["alternative"]]
+            target = _amount(test["minimum_edge_cny"])
+            check = {
+                "alternative": test["alternative"],
+                "minimum_edge_cny": money(target),
+                "edge_cny": delta,
+                "met": None if due > end or delta is None else Decimal(delta) >= target,
+            }
+        agenda.append(
+            {
+                "version": key,
+                "week": row["week"],
+                "review_on": row["review_on"],
+                "valuation_on": row["valuation_on"],
+                "status": status,
+                "days_past_due": max((end - due).days, 0) if status == "待补证" else 0,
+                "outcome_check": check,
+                "gaps": list(dict.fromkeys(gaps)),
+                "reassessment": row["reassessment"],
+                "reason": row["reason"],
+                "reconsider_if": row["reconsider_if"],
+            }
+        )
+    return sorted(agenda, key=lambda a: (a["status"] != "待补证", a["review_on"], a["version"]))
+
+
+def agenda_text(agenda: list[Json]) -> list[str]:
+    lines = []
+    for item in agenda:
+        late = item["days_past_due"]
+        label = f"逾期 {late} 天, " if late else ""
+        lines.append(
+            f"{item['week'][0]} 版本 {item['version'][:8]} / "
+            f"{item['review_on']} 复核, {label}{item['status']}。"
+        )
+        if item["status"] == "未到期":
+            continue
+        if check := item["outcome_check"]:
+            met = check["met"]
+            result = "待核" if met is None else ("达到" if met else "未达到")
+            lines.append(
+                f"事前约定: 首选比“{check['alternative']}”至少多 {check['minimum_edge_cny']} 元, "
+                f"{result}。金额检验不能代替原判断复核。"
+            )
+        if item["gaps"]:
+            lines.append("缺项: " + "; ".join(item["gaps"]) + "。")
+        if assessment := item["reassessment"]:
+            lines.append(f"上次判断复核: {assessment['conclusion']} ({assessment['source']})。")
+    return lines
 
 
 def review_text(row: Json, details: bool = False) -> str:
@@ -470,7 +548,10 @@ def review_text(row: Json, details: bool = False) -> str:
             lines.append("按用户原话复核调整或放弃的部分, 仅凭已关联订单不能推断完整执行。")
         else:
             lines.append("执行一致性待用户选择及真实订单。")
-        lines.append("事前理由 / " + row["reason"])
+        source = row["research"]
+        lines.append(f"事前证据 / {source['finding']} ({source['source']}, {source['checked_at']})")
+        lines.append("事前理由 / " + row["reason"] + "。取舍 / " + row["tradeoff"])
+        lines.append("原定改变条件 / " + row["reconsider_if"])
         assessment = row["reassessment"]
         lines.append(
             (
@@ -490,6 +571,44 @@ def review_text(row: Json, details: bool = False) -> str:
             note = "、".join(scenario["gaps"]) if value is None else f"含留存共 {value} 元"
             lines.append(name + " / " + note)
     return "\n".join(lines)
+
+
+def due_reviews(packet: Path, end: date, replay: Path | None) -> Json:
+    """Review even when there is no legacy batch, no Core or no new application."""
+    from investor_core.personal_brief import current_quotes
+
+    config = load(packet)
+    quotes = load(replay)["quotes"] if replay else {}
+    if not replay:
+        # Include the *unchosen* legs. Never request a different valuation date.
+        starts: dict[str, date] = {}
+        for path in (packet.resolve().parent / "advice-history").glob("????-??-??/*.json"):
+            advice = _advice(path)
+            terms = advice["terms"]
+            rules = terms.get("valuation_rules")
+            if not rules or _time(advice["issued_at"]).date() > end:
+                continue
+            if date.fromisoformat(rules["valuation_on"]) > end:
+                continue
+            for code, entry in rules["entries"].items():
+                day = date.fromisoformat(entry["nav_date"])
+                starts[code] = min(day, starts.get(code, day))
+        for code, start in starts.items():
+            quotes[code] = current_quotes(code, start, end, {})
+    rows = reviews(packet, config, quotes, end)
+    agenda = review_agenda(rows, end)
+    lines = agenda_text(agenda) or ["尚无需跟踪的事前建议。"]
+    due = {a["version"] for a in agenda if a["status"] != "未到期"}
+    lines.extend(review_text(row, details=True) for row in rows if row["version"] in due)
+    if quotes:
+        lines.append("公开净值单源 WARNING。仅按事前约定日期计算, 缺项不推算。")
+    return {
+        "end": end.isoformat(),
+        "review_agenda": agenda,
+        "advice_execution": rows,
+        "quotes": quotes,
+        "display_text": "\n".join(lines),
+    }
 
 
 def review_state(row: Json) -> tuple[object, ...]:

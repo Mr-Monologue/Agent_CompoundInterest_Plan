@@ -26,7 +26,7 @@ def checksum(path):
 
 
 @pytest.fixture
-def setup(tmp_path, monkeypatch, capsys):
+def setup(tmp_path, monkeypatch, capsys, request):
     now = datetime.fromisoformat("2025-05-05T09:00:00+08:00")
 
     class Clock(datetime):
@@ -90,6 +90,10 @@ def setup(tmp_path, monkeypatch, capsys):
             },
         },
     }
+    if getattr(request, "param", None) == "discovery":
+        args, _, _ = screen_fixture(tmp_path, packet, cli, monkeypatch)
+        terms["research"] = cli(*args)["discoveries"][0]["research"]
+        terms["outcome_test"] = {"alternative": "hold", "minimum_edge_cny": "5.00"}
     proposal = write(tmp_path / "proposal.json", terms)
     original = cli("--record-advice", proposal)
     assert cli("--record-advice", proposal) == original
@@ -425,3 +429,111 @@ def test_later_user_statement_links_only_explicitly_to_an_existing_application(s
     (row,) = reviews(packet, {}, {}, date.fromisoformat(WEEK[0]))
     assert len(row["actual"]["orders"]) == 2
     assert "事后说明" in personal_execution.review_text(row)
+
+
+def screen_fixture(root, packet, cli, monkeypatch):
+    from investor_core import personal_discovery
+
+    monkeypatch.setattr(personal_discovery, "datetime", personal_advice.datetime)
+    write(packet, {"snapshot": "holdings.json"})
+    write(root / "holdings.json", {"asof": "2025-04-23", "holdings": [{"code": "999222"}]})
+    days = ["2025-04-25", "2025-04-28", "2025-04-29", "2025-04-30"]
+    quotes = {
+        code: {
+            "code": code,
+            "source": {"url": "isolated/" + code},
+            "observations": [
+                {"date": day, "nav": price} for day, price in zip(days, prices, strict=True)
+            ],
+        }
+        for code, prices in [(CODE, [10, 9, 11, 12]), ("999222", [10, 8, 10, 13])]
+    }
+    file = write(root / "screen.json", {"quotes": quotes})
+    args = (
+        "--question",
+        "有什么值得关注",
+        "--start",
+        days[0],
+        "--end",
+        days[-1],
+        "--fund",
+        CODE,
+        "--compare-to",
+        "999222",
+        "--quotes",
+        file,
+    )
+    return args, quotes, file
+
+
+@pytest.mark.parametrize("setup", ["discovery"], indirect=True)
+def test_discovery_to_frozen_decision_to_due_and_next_week(setup):
+    _, _, cli, _, original, *_ = setup
+    outcome, _, evidence = prepare_outcome(setup)
+    args = ("--question", "现在需要复盘什么", "--quotes", evidence)
+    early = cli(*args, "--end", "2025-05-08")
+    assert early["review_agenda"][0]["status"] == "未到期"
+    assert early["review_agenda"][0]["outcome_check"]["met"] is None
+    waiting = cli(*args, "--end", DAY)
+    assert waiting["review_agenda"][0]["status"] == "待补证"
+    assert waiting["review_agenda"][0]["outcome_check"]["met"] is None
+    result = cli(*args, "--end", "2025-05-12")
+    review = result["advice_execution"][0]
+    assert review["version"] == original["version"]
+    assert review["research"]["observation"]["reference"] == "999222"
+    assert review["research"]["observation"]["window"] == ["2025-04-25", "2025-04-30"]
+    item = result["review_agenda"][0]
+    assert item["outcome_check"]["met"] is True
+    assert item["days_past_due"] == 3 and item["status"] == "待补证"
+    assert item["gaps"] == ["原判断缺复核证据: terms change"]
+    assert review["actual_minus_preferred_cny"] == "-0.84"
+    assert "回撤较浅" in result["display_text"]
+    outcome["reassessment"] = {
+        "finding": "isolated contrary evidence",
+        "source": "new disclosure",
+        "conclusion": "原论点被削弱",
+    }
+    write(evidence, outcome)
+    next_week = cli("--question", "本周怎么投", "--end", "2025-05-12", "--quotes", evidence)
+    assert next_week["review_agenda"][0]["status"] == "已复核"
+    assert "原论点被削弱" in next_week["display_text"]
+    assert "当周尚无正式建议版本" in next_week["display_text"]
+    assert next_week["application_week"]["remaining"] is None
+
+
+def test_discovery_dates_conflicts_and_repeat_without_orders(setup, monkeypatch):
+    root, packet, cli, *_ = setup
+    args, quotes, file = screen_fixture(root, packet, cli, monkeypatch)
+    first = cli(*args)
+    assert first["screen"][CODE]["recovered_on"] == "2025-04-29"
+    assert first["discoveries"][0]["change_gap_pp"] == "-10.00"
+    assert first["discoveries"][0]["drawdown_gap_pp"] == "10.00"
+    previous = write(root / "scan.json", first)
+    quotes[CODE]["observations"][0]["nav"] = "10.000"
+    quotes[CODE]["source"]["retrieved_at"] = "2025-05-05"
+    write(file, {"quotes": quotes})
+    repeat = cli(*args, "--previous", previous)
+    assert repeat["discoveries"][0]["state"] == "已见"
+    quotes[CODE]["observations"].pop(1)
+    write(file, {"quotes": quotes})
+    broken = cli(*args)
+    assert not broken["discoveries"] and CODE + "/999222" in broken["gaps"]
+    quotes[CODE]["observations"].append({"date": "2025-04-25", "nav": "100"})
+    write(file, {"quotes": quotes})
+    broken = cli(*args)
+    assert not broken["discoveries"] and CODE in broken["gaps"]
+    assert "999222" in broken["screen"]
+
+
+def test_revision_without_choice_never_assumes_cash(setup):
+    root, _, cli, clock, original, terms, *_ = setup
+    clock("2025-05-05T09:20:00")
+    terms["outcome_test"] = {"alternative": "hold", "minimum_edge_cny": "6.00"}
+    revised = cli("--record-advice", write(root / "revision.json", terms))
+    _, _, file = prepare_outcome(setup)
+    result = cli("--question", "哪些建议到期", "--quotes", file, "--end", "2025-05-12")
+    old, new = result["review_agenda"]
+    assert {old["version"], new["version"]} == {original["version"], revised["version"]}
+    pending = next(a for a in (old, new) if a["version"] == revised["version"])
+    assert pending["status"] == "待补证" and "未取得实际选择" in pending["gaps"][0]
+    assert result["advice_execution"][-1]["actual_minus_preferred_cny"] is None
