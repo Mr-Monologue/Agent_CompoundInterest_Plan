@@ -365,7 +365,12 @@ def run(
         result["diagnosis"] = detail
     result["display_text"] = "\n".join(lines)
     if not only_batch:
-        from investor_core.personal_execution import review_state, review_text, reviews
+        from investor_core.personal_execution import (
+            review_agenda,
+            review_state,
+            review_text,
+            reviews,
+        )
 
         tracked = reviews(path, packet, quotes, end)
         result["advice_execution"] = tracked
@@ -381,10 +386,12 @@ def run(
             previous_reviews = {
                 r["version"]: review_state(r) for r in prior.get("advice_execution", [])
             }
+            live_versions = {row["version"] for row in review_agenda(tracked, end)}
             changes = [
                 review_text(row)
                 for row in tracked
-                if previous_reviews.get(row["version"]) != review_state(row)
+                if row["version"] in live_versions
+                and previous_reviews.get(row["version"]) != review_state(row)
             ]
             result["display_text"] += "\n" + ("\n".join(changes) or "建议执行及可比结果均无变化。")
     return result
