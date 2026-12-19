@@ -288,6 +288,18 @@ def run(
         }
     )
     result = batch(orders, quotes, packet["events"], end)
+    monday = end - timedelta(days=end.weekday())
+    previous_friday = monday - timedelta(days=3)
+    if all(date.fromisoformat(o["nav_date"]) <= previous_friday for o in orders):
+        start_value = batch(orders, quotes, packet["events"], previous_friday)["common"]
+        latest_value = result["common"]
+        if (start_value and start_value["day"] == str(previous_friday)
+                and latest_value and latest_value["day"] > start_value["day"]):
+            result["batch_week"] = {
+                "from": start_value["day"],
+                "through": latest_value["day"],
+                "change_cny": money(Decimal(latest_value["pnl"]) - Decimal(start_value["pnl"])),
+            }
     batch_id = hashlib.sha256(json.dumps(sorted(refs)).encode()).hexdigest()
     result["batch_id"] = batch_id
     prior_id = prior.get("batch_id")
@@ -375,9 +387,8 @@ def run(
         tracked = reviews(path, packet, quotes, end)
         result["advice_execution"] = tracked
         result["full_text"] = result["display_text"]
-        monday = (end - timedelta(days=end.weekday())).isoformat()
         result["display_text"] = daily_summary(
-            result, prior, separate_week=monday in packet.get("application_weeks", {})
+            result, prior, separate_week=str(monday) in packet.get("application_weeks", {})
         )
         if tracked:
             result["full_text"] += "\n\n建议执行与对照复盘\n" + "\n".join(

@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
-  "version": "0.50.0",
+  "version": "0.50.1",
   "channel": "stable",
   "auto_update": true,
   "requires_manual_approval": true,
   "database_revision": "0047_optional_order_plan",
   "minimum_current_version": "0.5.3",
-  "notes": "On-demand public discovery, same-capital incremental comparisons, application-week checks and due review feedback. No migration change. Production restore, installation and financial posting require separate confirmation."
+  "notes": "Check sales restrictions before saving weekly advice, reconcile dated holding exposure and distinguish batch results from historical comparisons. No migration change. Production restore, installation and financial posting require separate confirmation."
 }

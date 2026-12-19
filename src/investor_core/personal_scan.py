@@ -13,7 +13,7 @@ import httpx
 
 from investor_core.personal_brief import Json
 from investor_core.personal_discovery import LOCAL
-from investor_core.research_brief import PublicResearch
+from investor_core.research_brief import INDEXES, PublicResearch
 from investor_core.research_update_sources import parse
 
 DIRECTORY = "https://fund.eastmoney.com/js/fundcode_search.js"
@@ -116,7 +116,7 @@ def collect(config: Json, end: date, client: PublicResearch) -> Json:
     tasks.extend(
         ("top", code) for code in sorted((codes | targets) - {"000032", "040046", "016452"})
     )
-    tasks.append(("index", "sh000001"))
+    tasks.extend(("index", symbol) for symbol in INDEXES)
     result: Json = {"end": end.isoformat(), "listing": listing, "errors": errors}
 
     def fetch(task: tuple[str, str]) -> Json:
