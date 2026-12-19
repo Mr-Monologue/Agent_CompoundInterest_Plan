@@ -113,7 +113,14 @@ class PublicResearch:
                 transport=self.transport,
                 trust_env=self.transport is None,
                 follow_redirects=False,
-                headers={"User-Agent": "Mozilla/5.0"},
+                headers={
+                    "User-Agent": "Mozilla/5.0",
+                    **(
+                        {"Referer": "https://fund.eastmoney.com/"}
+                        if url.startswith("https://fundf10.eastmoney.com/FundArchivesDatas.aspx")
+                        else {}
+                    ),
+                },
             ) as client,
             client.stream("GET", url, params=params) as response,
         ):
