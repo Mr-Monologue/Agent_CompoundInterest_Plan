@@ -8,7 +8,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from investor_core.daily_client import AssistantError, DailyClient
-from investor_core.personal_advice import _amount
+from investor_core.personal_advice import _amount, sales_blocks
 from investor_core.personal_brief import Json, load, money, unique
 from investor_core.personal_execution import agenda_text, review_agenda, review_text
 
@@ -25,7 +25,8 @@ def application_snapshot(root: Path, packet: Json, end: date, records: Json) -> 
         raise ValueError("Weekly evidence requires a timezone")
     if stamp and stamp.astimezone(ZoneInfo("Asia/Shanghai")).date() > end:
         facts = {}
-    budget = _amount(packet.get("regular_weekly_budget_cny", records["budget_cny"]))
+    budget = _amount(packet["regular_weekly_budget_cny"] if "regular_weekly_budget_cny" in packet
+                     else records["budget_cny"])
     items: Json = {}
     complete = bool(facts.get("complete") is True and facts.get("source"))
     for order in facts.get("orders", []):
@@ -144,11 +145,14 @@ def remaining(week: Json, account: Json, advice: list[Json]) -> None:
         )
 
 
-def answer(packet_path: Path, result: Json, client: DailyClient, question: str) -> Json:
+def answer(
+    packet_path: Path, result: Json, client: DailyClient, question: str, screen: Json | None = None
+) -> Json:
     for start, canonical in [
         ("看一下这周", "看看我的投资"),
         ("这周有什么", "看看我的投资"),
         ("本周我还能", "本周怎么投"),
+        ("本周完整投资建议", "本周怎么投"),
         ("我提交了", "我已经买了"),
         ("这周决定不买", "我已经买了"),
     ]:
@@ -204,6 +208,18 @@ def answer(packet_path: Path, result: Json, client: DailyClient, question: str) 
                 f"040046 和 016452 共用余量 {week['remaining_nasdaq_cny']} 元, "
                 "已含在周余额中, 渠道可买额另核。"
             )
+        if current and packet.get("discovery"):
+            terms = load(Path(current[-1]["source"]))["terms"]
+            facts = screen["facts"] if screen else {}
+            blocks = sorted({
+                reason for weights in terms["candidates"].values()
+                for reason in sales_blocks(facts, weights)
+            })
+            if blocks:
+                lines.append("旧方案仅供追溯, 需重评 " + "、".join(blocks))
+                current = []
+        else:
+            blocks = []
         if current:
             recommendation = load(Path(current[-1]["source"]))
             terms = recommendation["terms"]
@@ -214,14 +230,19 @@ def answer(packet_path: Path, result: Json, client: DailyClient, question: str) 
                 or any(a["decisions"] or a["actual"]["orders"] for a in current)
             ):
                 lines.append("执行状态已变化或余额待核, 旧金额仅供追溯, 不重复分配。")
-            elif limits or any(
-                entry.get("apply_at", "")[:10] < str(end)
-                for entry in terms.get("valuation_rules", {}).get("entries", {}).values()
-            ):
+            elif limits:
                 lines.append(
                     "本人受理时间、额度、起购或含费报价未核齐, 当前可确认执行 0 元。"
                     "保留现金至核清, 不视为已选择。"
                 )
+            now = datetime.now(ZoneInfo("Asia/Shanghai"))
+            expired = any(
+                datetime.fromisoformat(entry["apply_at"]) < now
+                if end == now.date() else entry["apply_at"][:10] < str(end)
+                for entry in terms.get("valuation_rules", {}).get("entries", {}).values()
+            )
+            if expired:
+                lines.append("约定申请时点已过, 以下为历史方案, 不能顺延。")
             lines.append(f"事前建议 {current[-1]['issued_at']}, 首选“{terms['preferred']}”。")
             for name, weights in terms["candidates"].items():
                 lines.append(
@@ -231,9 +252,14 @@ def answer(packet_path: Path, result: Json, client: DailyClient, question: str) 
                         f"{'留存现金' if k == 'cash' else k} {v} 元" for k, v in weights.items()
                     )
                 )
+                if name != terms["preferred"] and recommendation["candidate_limits"][name]:
+                    gaps = recommendation["candidate_limits"][name]
+                    lines.append("条件未齐 / " + "、".join(gaps))
             lines.extend([terms["reason"], terms["tradeoff"], terms["reconsider_if"]])
+            lines.append(terms["entry_rule"])
+            lines.append(f"约定估值日 {current[-1]['valuation_on']}, 复核日 {terms['review_on']}。")
             lines.append("金额为建议发布时的含费方案。执行前核对最新订单及渠道。")
-        else:
+        elif not blocks:
             lines.append("当周尚无正式建议版本。")
     elif question.startswith("我已经买了"):
         for advice in current:

@@ -66,6 +66,34 @@ def _receipt(dest: Path, terms: Json, saved: Json) -> Json:
     return {**saved, "version": dest.stem, "record": str(dest), "display_text": "\n".join(lines)}
 
 
+def sales_blocks(facts: Json, weights: Json) -> list[str]:
+    """An absent or adverse public quote cannot support a fresh allocation."""
+    blocked = []
+    for code, gross in weights.items():
+        if code == "cash" or not _amount(gross):
+            continue
+        state = facts.get("status", {}).get(code)
+        if code in facts.get("conflicts", []):
+            blocked.append(f"{code} 公告与销售页冲突")
+        elif state not in ("开放申购", "限大额"):
+            blocked.append(f"{code} 公开渠道{state or '申购状态待核'}")
+        else:
+            terms = facts.get("terms", {}).get(code, {})
+            for field in ("申购起点", "日累计申购限额"):
+                value = terms.get(field) or ""
+                match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)(万?)元", value)
+                if not match:
+                    if field == "日累计申购限额" and state == "限大额":
+                        blocked.append(f"{code} 公开限额待核")
+                    continue
+                limit = Decimal(match[1]) * (10000 if match[2] else 1)
+                if field == "申购起点" and _amount(gross) < limit:
+                    blocked.append(f"{code} 低于公开起购额")
+                if field == "日累计申购限额" and _amount(gross) > limit:
+                    blocked.append(f"{code} 超出公开单日上限")
+    return blocked
+
+
 def record_advice(packet: Path, proposal: Path) -> Json:
     if not packet.is_file():
         raise ValueError("Missing private personal packet")
@@ -168,6 +196,13 @@ def record_advice(packet: Path, proposal: Path) -> Json:
     for name, weights in candidates.items():
         if "cash" not in weights or sum(_amount(v) for v in weights.values()) != capital:
             raise ValueError("Each alternative must allocate the same principal including cash")
+        if private.get("discovery"):
+            facts = research.get("observation", {}).get("facts", {})
+            blocks = sales_blocks(facts, weights)
+            if blocks:
+                raise ValueError("请重新分配暂停或未核实的项目 " + "、".join(blocks))
+            if observed_on != now.date():
+                raise ValueError("需重新核实当日申购状态")
         gaps = []
         if occupied is None or orders_day != now.date():
             gaps.append("当期订单占用待核")
@@ -193,6 +228,14 @@ def record_advice(packet: Path, proposal: Path) -> Json:
                 gaps.append(code + " 低于起购额")
             if stale or not channel["fee_basis"]:
                 gaps.append(code + " 当次费用待核")
+            if private.get("discovery"):
+                entry = terms.get("valuation_rules", {}).get("entries", {}).get(code, {})
+                apply_day = entry.get("apply_at", "")[:10]
+                valid = channel.get("valid_on", checked_days[code].isoformat())
+                if not apply_day or valid != apply_day or not channel.get("acceptance_source"):
+                    gaps.append(code + " 申请日受理及净值归属待核")
+                if f"{_amount(gross):.2f}" not in entry.get("fees_by_gross_cny", {}):
+                    gaps.append(code + " 该金额实付费用待核")
         limitations[name] = gaps
     # Machine-readable terms must be fixed before entry, never supplied by the review.
     rules = terms.get("valuation_rules")

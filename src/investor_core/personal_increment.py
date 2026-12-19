@@ -133,6 +133,22 @@ def analyse(raw: Json, config: Json, panel: Json, codes: list[str]) -> Json:
         m: {c: str((values[i] - 1) * 100) for c, values in factors.items()}
         for i, m in enumerate(months)
     }
+    # Compare just the discretionary sleeve, even if a common leg cannot be bought.
+    if "002340" in factors:
+        amount = _amount(config["allocation"]["002340"])
+        base = factors["002340"]
+        sleeves = {"cash": [ONE] * len(months), "002340": base}
+        sleeves.update({c: factors[c] for c in codes if c in factors})
+        result["sleeves"] = {
+            c: {
+                **_stats(months, path, base),
+                "end_cny": money(amount * _growth(path)),
+                "vs_cash_cny": money(amount * (_growth(path) - ONE)),
+                "vs_original_cny": money(amount * (_growth(path) - _growth(base))),
+                "tests": _robustness(months, base, path),
+            }
+            for c, path in sleeves.items()
+        }
     if {"022463", "000032", "002340"} <= factors.keys():
         for c in codes:
             if c in factors:

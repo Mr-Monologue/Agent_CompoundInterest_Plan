@@ -11,7 +11,7 @@ from investor_core.personal_brief import Json, load, money
 from investor_core.personal_discovery import LOCAL
 from investor_core.personal_increment import analyse
 from investor_core.personal_scan import adjusted, collect
-from investor_core.research_brief import PublicResearch
+from investor_core.research_brief import INDEXES, PublicResearch
 
 
 def _known(row: Json, end: date) -> bool:
@@ -154,8 +154,9 @@ def summary(raw: Json, spec: Json, portfolio: Json, panel: Json, previous: Json)
     start = friday - timedelta(days=7)
     moves: Json = {}
     late = []
-    for code in ["sh000001", "003096", "002340", "040046", "016452", *codes]:
-        if code == "sh000001":
+    universe = list(dict.fromkeys(["040046", "016452", *spec["held"], *spec["watch"], *codes]))
+    for code in [*INDEXES, *universe]:
+        if code in INDEXES:
             idx = raw.get("index", {}).get(code, {})
             series = {r["date"]: Decimal(r["close"]) for r in idx.get("observations", [])}
             if idx.get("status") == "SOURCE_CONFLICT":
@@ -176,7 +177,7 @@ def summary(raw: Json, spec: Json, portfolio: Json, panel: Json, previous: Json)
     for c, record in spec["announcements"].items():
         if record["checked_at"][:10] == str(end):
             status.setdefault(c, record["state"])
-    status = {c: status.get(c) for c in ("040046", "016452", *codes)}
+    status = {c: status.get(c) for c in universe}
     key = {
         "through": str(friday),
         "moves": moves,
@@ -306,7 +307,7 @@ def summary(raw: Json, spec: Json, portfolio: Json, panel: Json, previous: Json)
         "checked_at": raw["checked_at"],
         "finding": finding,
     }
-    concise = [state + "。保持原判断, 核实本人受理条件后再考虑新增。", *alerts, scope]
+    concise = [state + "。核实本人受理条件后再考虑新增。", *alerts, scope]
     return {
         "facts": key,
         "state": state,
