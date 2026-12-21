@@ -604,6 +604,18 @@ def main() -> None:
                        help="Analyze a source-bound weekly packet alongside its disclosure")
     brief.add_argument("--market-only", action="store_true",
                        help="Skip local Core; fund arguments are a watchlist, not holdings")
+    exits = sub.add_parser("exit-replay", help="001532 只读历史退出模拟")
+    exits.add_argument("--start", required=True, type=date.fromisoformat)
+    exits.add_argument("--end", required=True, type=date.fromisoformat)
+    exits.add_argument("--reference", type=date.fromisoformat, help="额外对照的退出净值日")
+    exits.add_argument("--capital", default="10000")
+    exits.add_argument("--arm", default="0.20")
+    exits.add_argument("--trail", default="0.10")
+    exits.add_argument("--retain", default="0.60")
+    exits.add_argument("--fee", default="0")
+    evidence = exits.add_mutually_exclusive_group()
+    evidence.add_argument("--snapshot", type=Path, help="离线读取原始资料")
+    evidence.add_argument("--capture", type=Path, help="另存公开资料, 不覆盖已有文件")
     observation = sub.add_parser("market-observation", help="Read source-bound market evidence")
     observation.add_argument("packet", type=Path)
     validation = sub.add_parser("peer-validation", help="Read archived comparison validation")
@@ -668,11 +680,49 @@ def main() -> None:
     flow.add_argument("--parent", default="")
     args = parser.parse_args()
     result: Any
+    if args.command == "exit-replay":
+        from investor_core.exit_replay import collect, history, render, replay
+        from investor_core.personal_brief import load
+        from investor_core.research_brief import PublicResearch
+
+        try:
+            evidence_packet = load(args.snapshot) if args.snapshot else collect(PublicResearch())
+            result = replay(
+                history(evidence_packet, args.start, args.end),
+                capital=Decimal(args.capital), arm=Decimal(args.arm), trail=Decimal(args.trail),
+                retain=Decimal(args.retain), fee=Decimal(args.fee), reference=args.reference,
+            )
+            result["sources"] = [evidence_packet[k]["source"] for k in ("nav", "div")]
+            if args.capture:
+                with args.capture.open("x", encoding="utf-8") as output:
+                    json.dump(evidence_packet, output, ensure_ascii=False)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, ArithmeticError,
+                httpx.HTTPError) as exc:
+            parser.exit(2, f"退出回放资料或参数无效: {exc}\n")
+        print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else render(result))
+        return
     if args.command == "research-brief" and args.compare_to and not (
         args.personal and args.fund and args.question
         and args.question.startswith(("有什么值得关注", "发现机会", "发现风险"))
     ):
         parser.error("--compare-to needs a personal discovery question and --fund")
+    if args.command == "research-brief" and args.question:
+        from investor_core.exit_monitor import daily, question_index
+
+        index = question_index(args.question)
+        if index is not None:
+            if (args.record_advice or args.track_advice or args.batch_only or args.fund
+                    or args.weekly_packet or args.collect_product_pages):
+                parser.error("Exit research is read-only and uses its own evidence")
+            try:
+                result = daily(index, args.end, args.start,
+                               personal_packet_path(args.personal) if args.personal else None,
+                               args.quotes, args.previous)
+            except (OSError, KeyError, TypeError, ValueError, ArithmeticError) as exc:
+                parser.exit(2, f"Invalid exit evidence: {exc}\n")
+            print(json.dumps(result, ensure_ascii=False, indent=2)
+                  if args.json else result["display_text"])
+            return
     if args.command == "research-brief" and args.personal:
         from investor_core.personal_brief import run
 
