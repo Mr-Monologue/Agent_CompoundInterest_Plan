@@ -469,3 +469,19 @@ investor-assistant research-brief --personal data/daily.json --question "今天�
 `--previous`，并提供检查间的完整路径。买入、追加、赎回每笔都需填写 fee，确认免收费
 填写 0。缺省或 null 时，依赖该费用的个人损益和退出判断未知，产品情景仍单独展示。
 90 日复盘分列已评价、未到期和缺数次数；无有效样本时错误退出为未判定。
+
+### S02 按需市场观察与卫星仓回放
+
+在已安装本分支的 Python 3.11 开发环境运行以下命令。第一条联网读取公开市场，后两条只用人工样本。
+
+```bash
+investor-assistant research-brief --question '今天市场有什么变化，有没有我没持有的机会？'
+python tests/s02_sample.py protect > protect.json
+investor-assistant --json research-brief --question '今天市场有什么变化，有没有我没持有的机会？' --quotes protect.json
+```
+
+- 不需指定产品。默认不读取个人包。可显式加 `--personal <daily.json>` 在本地核对 snapshot、discovery.watch、research_pairs 及可用的 diagnosis。只向数据源查询公开面板和目录筛出的工具。未取得快照时个人适配和池外关系未知。快照周变化仅按可覆盖端点估算。
+- 加 `--json` 查看 sources、directory.counts、screen、market.all、observations 及 review.trials/stats。公开结果的 snapshot 文件可原样作为 `--quotes` 断网复读。上次命令完整 JSON 可作 `--previous`。历史和合成包支持 `--end YYYY-MM-DD` 截断。禁止用今天的公开目录回填过去。默认在 `.recovery/s02` 保存本地证据，可用 `--research-state-dir` 指向隔离目录。不要提交输入、输出或缓存。
+- 公开面板是 12 个人民币 ETF 的收盘价，交易日以参照报价为准，未复权。相对强弱两端和中间优先有信号的方向最多三条。先查完整目录，再按股票 ETF、方向名称、优先精确名称和代码选每方向最多四个核查。使用同标的、两季前十、代理重合、报价和存续证据，首个合格同标的工具代表该组。存续由当期目录及同步行情佐证，申赎资格另核。缺数及单源保留 WARNING。成交额比较相邻两个五日总额，不推断资金流。
+- 公开采集每次最多 80 个请求，单次超时 15 秒。行情缓存 15 分钟，目录和披露按日缓存，增量重查重叠区间。来源冲突停用受影响区间。首次可知以实际获取时间为界。HISTORICAL 包需要当时的目录、映射、披露、含时区的 known_at 和逐日可比路径。场外 UNIT_NAV 逐日显式给出 distribution，按除息再投。样本按总回报路径计价，费用用小数费率。场内另验交易价格、资格及溢价。缺少交易条件只作研究。
+- 对照样本把 protect 改为 loss、late、blocked、flat、recover、double、slow、original 或 cash。按次交易日 10 点申请，跨截止顺延，确认前不卖，赎回待到账不复用。逐笔独立观察一万元账户的两千元卫星仓，组合另以八千元原品及两千元现金为起点。组合比较共同端点市值，未卖部分不扣假想卖费。退出后 20 个交易日比较实际模拟净回款和保留份额市值，错过金额按窗口最高市值计算。60 日翻倍率按计价后第 60 个交易日单笔净值评价，另记首次触及天数。不同信号可能重叠，不累加为组合收益。

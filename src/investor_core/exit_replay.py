@@ -127,6 +127,10 @@ def path_metrics(path: dict[date, Decimal], basis: Decimal | None = None) -> Jso
     }
 
 
+def trailing_allowance(peak: Decimal, capital: Decimal, arm: Decimal, trail: Decimal) -> Decimal:
+    return trail * max(peak / 2, capital * (1 + arm))
+
+
 def _scenario(
     mode: str,
     path: dict[date, Decimal],
@@ -188,7 +192,7 @@ def _scenario(
         if mode != "trend" and peak < capital * (1 + arm):
             continue
         # Tighten the peak-relative band as the gain grows, down to half its width.
-        allowance = trail * max(peak / 2, capital * (1 + arm))
+        allowance = trailing_allowance(peak, capital, arm, trail)
         levels = {
             "dynamic": peak - allowance,
             "protect": capital + (peak - capital) * retain,
