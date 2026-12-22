@@ -289,3 +289,83 @@ def test_reentry_with_only_new_batch_retains_closed_history():
     assert current["events"] == [{**closed["events"][0], "new": False}]
     assert current["time_weighted"]["peak_return_pct"] == "2.00"
     assert position(fresh, end + timedelta(days=2), current)["events"] == current["events"]
+
+
+def reentry_history():
+    item = holding(100, 140, 90, 90, 80, 100, 130, 90)
+    item["rows"][3].update(sell=10, fee=0)
+    item["rows"][5].update(buy=3, fee=0)
+    return item
+
+
+def test_batch_event_id_is_independent_of_closed_and_idle_rows():
+    item = reentry_history()
+    end = START + timedelta(days=7)
+    first, second = position(item, end)["events"]
+    assert first["id"] != second["id"]
+    for offset in (4, 5):
+        short = {**item, "rows": item["rows"][offset:]}
+        assert position(short, end)["events"][0]["id"] == second["id"]
+    item["rows"][1]["nav"] = 160
+    assert position(item, end)["events"][-1]["id"] == second["id"]
+    item["rows"][5]["buy"] = 4
+    assert position(item, end)["events"][-1]["id"] != second["id"]
+
+
+def test_receipt_and_seen_follow_batch_across_windows(tmp_path):
+    item = reentry_history()
+    end = START + timedelta(days=7)
+    source, prior = tmp_path / "p.json", tmp_path / "prev.json"
+
+    def check(rows, through, previous):
+        source.write_text(json.dumps({"exit_positions": [{**item, "rows": rows}]}))
+        prior.write_text(json.dumps({"positions": [previous]}))
+        return monitor(source, through, prior)[0]
+
+    rows = item["rows"]
+    early = position(item, end - timedelta(days=1))
+    caught = check(rows[5:], end, early)
+    old, risk = caught["events"]
+    assert not old["new"] and risk["new"]
+    repeated = check(rows, end, caught)
+    assert not any(e["new"] for e in repeated["events"])
+    item["receipts"] = [{"id": risk["id"], "on": str(end), "source": "receipt"}]
+    for window in (rows, rows[5:], rows):
+        repeated = check(window, end, repeated)
+        old, event = repeated["events"]
+        assert old["status"] == "事后可检出"
+        assert event["id"] == risk["id"] and event["status"] == "已提醒"
+        assert not event["new"]
+
+
+def test_pre_fix_receipt_migrates_with_complete_history():
+    import hashlib
+
+    item = reentry_history()
+    end = START + timedelta(days=7)
+    legacy = hashlib.sha256(b"001532:satellite")
+    for row in item["rows"]:
+        legacy.update(json.dumps(row, sort_keys=True).encode())
+    key = legacy.hexdigest()
+    item["receipts"] = [{"id": key, "on": str(end), "source": "old receipt"}]
+    full = position(item, end)
+    assert full["events"][-1]["status"] == "已提醒"
+    short = {**item, "rows": item["rows"][5:]}
+    migrated = position(short, end, full)
+    assert migrated["events"][-1]["status"] == "已提醒"
+    assert not migrated["events"][-1]["new"]
+    assert not position({**item, "receipts": []}, end, {"seen": [key]})["events"][-1]["new"]
+    short["rows"][1]["nav"] = 135
+    assert position(short, end, migrated)["events"][-1]["status"] == "事后可检出"
+
+
+def test_receipt_for_closed_batch_arrives_after_window_shrinks():
+    item = reentry_history()
+    end = START + timedelta(days=7)
+    previous = position(item, end)
+    old, current = previous["events"]
+    item["rows"] = item["rows"][5:]
+    item["receipts"] = [{"id": old["id"], "on": str(end), "source": "old receipt"}]
+    archived, repeated = position(item, end, previous)["events"]
+    assert archived == {**old, "new": False, "status": "已提醒"}
+    assert repeated == {**current, "new": False}

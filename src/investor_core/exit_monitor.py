@@ -101,7 +101,19 @@ def position(item: Json, end: date, previous: Json | None = None) -> Json:
     invalid = False
     seen = set((previous or {}).get("seen", []))
     receipts = {r["id"]: r for r in item.get("receipts", []) if r.get("source")}
-    digest = hashlib.sha256(f"{code}:{role}".encode())
+    seed = hashlib.sha256(f"{code}:{role}".encode())
+    batch = seed.copy()
+    # Pre-fix receipts used a digest of the whole input, including closed batches.
+    legacy = seed.copy()
+    aliases = dict((previous or {}).get("legacy_event_ids", {}))
+
+    def has_receipt(key: str, since: date) -> bool:
+        return any(
+            since <= date.fromisoformat(receipts[k]["on"]) <= end
+            for k in (key, *aliases.get(key, []))
+            if k in receipts
+        )
+
     for row in item["rows"]:
         day = date.fromisoformat(row["date"])
         if day > end:
@@ -113,15 +125,18 @@ def position(item: Json, end: date, previous: Json | None = None) -> Json:
             continue
         if last is None and previous:
             # Recompute overlapping history. Earlier batches may have left the input window.
-            events.extend(
-                {**event, "new": False}
-                for event in previous.get("events", [])
-                if date.fromisoformat(event["date"]) < day
-            )
+            for event in previous.get("events", []):
+                if date.fromisoformat(event["date"]) < day:
+                    archived = {**event, "new": False}
+                    since = date.fromisoformat(event.get("known_on") or event["date"])
+                    if has_receipt(event["id"], since):
+                        archived["status"] = "已提醒"
+                    events.append(archived)
         if shares and last and (day - last).days > 11:
             raise ValueError("缺少连续持有路径")
         last, known = day, disclosed
-        digest.update(json.dumps(row, sort_keys=True).encode())
+        evidence = json.dumps(row, sort_keys=True).encode()
+        legacy.update(evidence)
         nav = number(row["nav"], positive=True)
         buy, sell = number(row.get("buy", 0)), number(row.get("sell", 0))
         fee = number(row["fee"]) if row.get("fee") is not None else None
@@ -136,6 +151,7 @@ def position(item: Json, end: date, previous: Json | None = None) -> Json:
                 raise ValueError("缺少期初份额")
             if not buy:
                 continue
+            batch = seed.copy()
             path, series, prior = {}, [], set()
             missing_fee = None
             index = peak = D(1)
@@ -150,6 +166,7 @@ def position(item: Json, end: date, previous: Json | None = None) -> Json:
             index *= 1 + gain / before
             if row.get("reinvest"):
                 shares += income / nav
+        batch.update(evidence)
         if sell > shares or (fee is not None and fee >= (shares + buy) * nav):
             raise ValueError("赎回超出份额或费用无效")
         if (buy or sell) and fee is None and missing_fee is None:
@@ -180,9 +197,13 @@ def position(item: Json, end: date, previous: Json | None = None) -> Json:
             invalid = row["thesis_invalid"]
         reasons = _rules(role, series, peak, (day - next(iter(path))).days, benchmark, invalid)
         if shares and set(reasons) - prior:
-            key = digest.hexdigest()
-            receipt = receipts.get(key)
-            delivered = bool(receipt and disclosed <= date.fromisoformat(receipt["on"]) <= end)
+            key = batch.hexdigest()
+            old_keys = set(aliases.get(key, []))
+            if legacy.hexdigest() != key:
+                old_keys.add(legacy.hexdigest())
+                aliases[key] = sorted(old_keys)
+            keys = old_keys | {key}
+            delivered = has_receipt(key, disclosed)
             events.append(
                 {
                     "id": key,
@@ -190,7 +211,7 @@ def position(item: Json, end: date, previous: Json | None = None) -> Json:
                     "known_on": row.get("known_on"),
                     "reasons": reasons,
                     "status": "已提醒" if delivered else "事后可检出",
-                    "new": key not in seen and not delivered,
+                    "new": seen.isdisjoint(keys) and not delivered,
                 }
             )
             seen.add(key)
@@ -198,6 +219,8 @@ def position(item: Json, end: date, previous: Json | None = None) -> Json:
     if not last:
         raise ValueError("缺少在持批次及净值")
     history_fields = {"code": code, "through": str(last), "events": events, "seen": sorted(seen)}
+    if aliases:
+        history_fields["legacy_event_ids"] = aliases
     if missing_fee:
         return {**history_fields, "status": "UNKNOWN", "reason": f"{missing_fee} 交易费用未知"}
     if not path:
@@ -298,6 +321,7 @@ def monitor(packet: Path, end: date, previous: Path | None) -> list[Json]:
                     "status": "UNKNOWN",
                     "reason": str(exc),
                     "seen": old.get(code, {}).get("seen", []),
+                    "legacy_event_ids": old.get(code, {}).get("legacy_event_ids", {}),
                 }
             )
     for code in sorted(known - codes):
@@ -307,6 +331,7 @@ def monitor(packet: Path, end: date, previous: Path | None) -> list[Json]:
                 "status": "UNKNOWN",
                 "reason": "缺少在持批次和连续净值",
                 "seen": old.get(code, {}).get("seen", []),
+                "legacy_event_ids": old.get(code, {}).get("legacy_event_ids", {}),
             }
         )
     return result
