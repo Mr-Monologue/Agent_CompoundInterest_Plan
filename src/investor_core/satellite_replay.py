@@ -30,6 +30,17 @@ STAKE = CAPITAL * D(RULES["allocation"])
 HORIZON = int(RULES["horizon"])
 
 
+def redemption_block(terms: Json, units: D, requested: D) -> str | None:
+    """A full redemption has no residual position, but still has a minimum order."""
+    if not 0 < requested <= units:
+        return "赎回份额无效"
+    if requested < D(str(terms.get("min_redeem_units", "0"))):
+        return "不足最低赎回份额"
+    if requested < units and units - requested < D(str(terms.get("min_remaining_units", "0"))):
+        return "低于最低剩余份额"
+    return None
+
+
 def compare(days: list[str], old: Json, new: Json, fund: Json, original: Json) -> Json:
     """Value independent alternatives at one endpoint. Never borrow unsettled cash."""
     existing = CAPITAL - STAKE
@@ -57,18 +68,15 @@ def compare(days: list[str], old: Json, new: Json, fund: Json, original: Json) -
         if days[sale] > t.get("until", "9999-12-31"):
             raise ValueError("原品赎回条件过期")
         available = sale + t["confirm"] + t["settle"]
-        dates["redeem_on"] = days[sale]
         if available >= len(days):
             raise ValueError("赎回资金尚未到账")
-        dates["cash_on"] = days[available]
         units = amount / price(old, 0)
-        if units < D(t.get("min_redeem_units", "0")):
-            raise ValueError("不足最低赎回份额")
-        if amount < existing and (existing - amount) / price(old, 0) < D(
-            t.get("min_remaining_units", "0")
-        ):
-            raise ValueError("低于最低剩余份额")
-        return units * price(old, sale) * (1 - D(t["sell_fee"])), available
+        block = redemption_block(t, existing / price(old, 0), units)
+        if block:
+            raise ValueError(block)
+        proceeds = units * price(old, sale) * (1 - D(t["sell_fee"]))
+        dates.update(redeem_on=days[sale], cash_on=days[available])
+        return proceeds, available
 
     def purchase(amount: D, available: int) -> D:
         block = gate(fund, start, amount)
@@ -130,6 +138,7 @@ def experiment(days: list[str], path: Json, f: Json, style: str) -> Json:
     series: list[D] = []
     history: list[Json] = []
     exits: list[Json] = []
+    rejected: list[Json] = []
     high = CAPITAL
     dd = D(0)
     peak = STAKE
@@ -152,32 +161,47 @@ def experiment(days: list[str], path: Json, f: Json, style: str) -> Json:
         if i == confirmed:
             action = "确认持有"
         price = D(path[day]["price"])
-        if pending and i == pending[0] and day > t.get("until", "9999-12-31"):
-            action = "渠道过期, 退出未执行"
-        elif pending and i == pending[0]:
+        if pending and i == pending[0]:
             _, qty, reason = pending
-            gross = qty * price
-            fee = gross * D(t["sell_fee"])
-            fees += fee
-            units -= qty
-            net = gross - fee
-            release = i + t["confirm"] + t["settle"]
-            if release == i:
-                cash += net
-            else:
-                receivable[release] = receivable.get(release, D(0)) + net
-            action = "减仓" if units else "退出"
-            exits.append(
-                {
-                    "signal": signal_day,
-                    "pricing": day,
-                    "reason": reason,
-                    "net": money(net),
-                    "available": days[release] if release < len(days) else None,
-                    "units": str(qty),
-                    "fee": money(fee),
-                }
+            rejection = (
+                "渠道过期"
+                if day > t.get("until", "9999-12-31")
+                else redemption_block(t, units, qty)
             )
+            if rejection:
+                rejected.append(
+                    {
+                        "signal": signal_day,
+                        "day": day,
+                        "units": str(qty),
+                        "reason": rejection,
+                        "trigger": reason,
+                    }
+                )
+                action = f"退出受阻, {rejection}"
+            else:
+                gross = qty * price
+                fee = gross * D(t["sell_fee"])
+                fees += fee
+                units -= qty
+                net = gross - fee
+                release = i + t["confirm"] + t["settle"]
+                if release == i:
+                    cash += net
+                else:
+                    receivable[release] = receivable.get(release, D(0)) + net
+                action = "减仓" if units else "退出"
+                exits.append(
+                    {
+                        "signal": signal_day,
+                        "pricing": day,
+                        "reason": reason,
+                        "net": money(net),
+                        "available": days[release] if release < len(days) else None,
+                        "units": str(qty),
+                        "fee": money(fee),
+                    }
+                )
             pending = None
         reserved = STAKE if i < buy else D(0)
         wealth = cash + reserved + sum(receivable.values(), D(0)) + units * price
@@ -191,7 +215,14 @@ def experiment(days: list[str], path: Json, f: Json, style: str) -> Json:
                 doubled = i - buy
         if i >= buy:
             series.append(price)
-        if units and pending is None and i >= confirmed:
+        # A rejected partial order cannot turn into a sale. Only a separate
+        # full-exit trigger on a later day may request the remaining position.
+        may_request = not rejected or (
+            rejected[-1]["trigger"] == "分批兑现"
+            and rejected[-1]["day"] < day
+            and rejected[-1]["reason"] != "渠道过期"
+        )
+        if units and pending is None and i >= confirmed and may_request:
             # A decision cannot use late pricing. A previously submitted order still settles.
             visible = []
             for offset, observed in enumerate(series):
@@ -213,7 +244,7 @@ def experiment(days: list[str], path: Json, f: Json, style: str) -> Json:
                 elif top >= entry * (1 + D(RULES["arm"])) and visible[-1] <= top - band:
                     if style == "dynamic" or visible[-1] <= top - 2 * band:
                         reason = "移动止盈"
-                    elif not exits:
+                    elif not exits and not rejected:
                         reason = "分批兑现"
                         qty = units / 2
             if reason:
@@ -260,7 +291,7 @@ def experiment(days: list[str], path: Json, f: Json, style: str) -> Json:
                 "net_vs_hold_cny": delta,
             },
         )
-    expired = any("渠道过期" in entry["action"] for entry in history)
+    blocked = bool(rejected)
     final = D(history[last]["trade"])
     return {
         "style": style,
@@ -274,9 +305,10 @@ def experiment(days: list[str], path: Json, f: Json, style: str) -> Json:
         "account_principal": money(CAPITAL),
         "account_end": history[last]["equity"],
         "horizon_end": days[last],
-        "realized_double": final >= 2 * STAKE if len(days) > cutoff and not expired else None,
-        "horizon_complete": len(days) > cutoff and not expired,
-        "exit_blocked": expired,
+        "realized_double": final >= 2 * STAKE if len(days) > cutoff and not blocked else None,
+        "horizon_complete": len(days) > cutoff and not blocked,
+        "exit_blocked": blocked,
+        "blocked_orders": rejected,
         "days_to_double": doubled,
         "max_risk_cny": money(CAPITAL * D(RULES["risk"])),
         "uninvested_cny": money(CAPITAL - STAKE),
@@ -293,8 +325,10 @@ def experiment(days: list[str], path: Json, f: Json, style: str) -> Json:
         "wrong_exits": sum(e["wrong_20"] is True for e in exits)
         if any(e["wrong_20"] is not None for e in exits)
         else None,
-        "status": "退出受阻"
-        if expired
+        "status": "分批受阻后另行退出"
+        if blocked and not units
+        else "退出受阻"
+        if blocked
         else "已退出"
         if exits and not units
         else "待执行"

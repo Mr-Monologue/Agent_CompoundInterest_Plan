@@ -296,24 +296,53 @@ def follow_public(result: Json, prior: Json | None, raw: Json, cut: datetime) ->
             t["first_snapshot"] = result["snapshot"]
             t["first_cutoff"] = result["cutoff"]
         path = paths.get(code, {})
-        sessions = [d for d in paths.get(REFERENCE, {}) if d > day]
+        # Keep the reference sessions already observed, even if a new public
+        # snapshot is shorter. Once known, the end date never shifts again.
+        horizon = signal["rules"]["horizon"]
+        end = t.get("evaluation_end")
+        if not end:
+            sessions = sorted(
+                set(t.get("evaluation_sessions", []))
+                | {d for d in paths.get(REFERENCE, {}) if d > day}
+            )[:horizon]
+            t["evaluation_sessions"] = sessions
+            end = sessions[-1] if len(sessions) == horizon else None
+            t["evaluation_end"] = end
         status = "new" if k not in known and day == str(cut.date()) else "tracking"
-        if len(sessions) >= RULES["horizon"] or not path or result["market"].get("blocked"):
+        unavailable = not path or result["market"].get("blocked")
+        if end or unavailable:
             status = "archived"
-        if sessions and not result["market"].get("blocked"):
-            target = sessions[min(len(sessions), RULES["horizon"]) - 1]
-            if target in path and signal.get("tool_quotes"):
+        target = end or (t["evaluation_sessions"][-1] if t["evaluation_sessions"] else None)
+        control = t.get("price_control", {})
+        if target and signal.get("tool_quotes"):
+            if target in path and (end or not unavailable):
                 start = D(signal["tool_quotes"][-1]["price"])
                 change = D(path[target]["price"]) / start - 1
-                t["price_control"] = {
-                    "through": target,
-                    "gross_cny": money(STAKE * change),
-                    "basis": "仅价格对照, 假设信号收盘等值 2000 元, 未计费用分红, 非成交",
-                    "known_at": path[target]["known_at"],
-                }
+                gross = money(STAKE * change)
+                if (
+                    control.get("through") != target
+                    or control.get("price") != path[target]["price"]
+                ):
+                    if end and control.get("through") == end and prior:
+                        t["supersedes_record"] = prior.get("record")
+                    t["price_control"] = {
+                        "through": target,
+                        "price": path[target]["price"],
+                        "gross_cny": gross,
+                        "basis": "仅价格对照, 假设信号收盘等值 2000 元, 未计费用分红, 非成交",
+                        "known_at": path[target]["known_at"],
+                    }
                 t.pop("gap_on", None)
-            else:
+            elif control.get("through") != target:
                 t["gap_on"] = target
+        # R1 also archives temporarily unavailable trials. Only a priced end is final.
+        t["evaluation_status"] = (
+            "matured"
+            if end and t.get("price_control", {}).get("through") == end
+            else "missing"
+            if unavailable or t.get("gap_on")
+            else "tracking"
+        )
         counts[status] += 1
         t["tracking_status"] = status
     trials = sorted(
@@ -352,6 +381,11 @@ def review_lines(result: Json) -> list[str]:
                 lines.append(
                     f"{labels[t['tracking_status']]}。首查 {t.get('first_cutoff', '未知')}。"
                 )
+            if t.get("evaluation_end"):
+                label = "已到期评价" if t["evaluation_status"] == "matured" else "到期待补数"
+                lines.append(f"固定评价日 {t['evaluation_end']}, {label}。")
+            elif t.get("evaluation_status") == "missing":
+                lines.append("暂缺资料, 未确认到期。")
             if t.get("price_control"):
                 control = t["price_control"]
                 lines.append(
@@ -383,8 +417,13 @@ def review_lines(result: Json) -> list[str]:
                 lines.append(
                     f"{style} 单笔净变动 {r['net_cny']} 元, 费用 {r['fees']} 元, "
                     f"模拟账户最大回撤 {r['drawdown_pct']}%, {r['status']}。"
-                    + ("窗口未满。" if not r["horizon_complete"] else "")
+                    + ("窗口未满。" if not r["horizon_complete"] and not r["exit_blocked"] else "")
                 )
+                for blocked in r["blocked_orders"]:
+                    lines.append(
+                        f"{blocked['day']} {blocked['units']} 份退出受阻, "
+                        f"{blocked['reason']}。此笔未成交, 该路径不计翻倍样本。"
+                    )
                 for order in r["exits"]:
                     phase = order["review_on"] or "未满 20 日, 阶段值"
                     progress = order["progress"]
