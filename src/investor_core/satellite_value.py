@@ -69,13 +69,13 @@ def cases(account: Json, start: str, end: str) -> list[Json]:
                 reasons.append("受阻")
             if action != "预留" and not t["blocked"]:
                 reasons.append("主动放弃" if "未定" in action else "资金限制")
-            if run.get("exits") and D(run["net_cny"]) < 0:
+            if run.get("exits") and run.get("net_cny") is not None and D(run["net_cny"]) < 0:
                 reasons.append("入场错误")
             if run.get("wrong_exits"):
                 reasons.append("退出过早")
             if D(run.get("giveback_pct") or 0) > 0:
                 reasons.append("利润回吐")
-            if run.get("exits") and D(run["net_cny"]) > 0:
+            if run.get("exits") and run.get("net_cny") is not None and D(run["net_cny"]) > 0:
                 reasons.append("盈利退出")
             rows.append(
                 {
@@ -202,8 +202,11 @@ def report(result: Json, state: Json) -> None:
         for obs in decisions[last]["observations"]:
             code = obs["direction"]
             path = state["marks"].get(code, {})
-            if today in path and last in path and today not in state["invalid"].get(code, []):
-                move = D(path[today]["price"]) / D(state["fills"][code][last]["price"]) - 1
+            original = state.get("price_observations", {}).get(code, {}).get(last) or state[
+                "fills"
+            ].get(code, {}).get(last)
+            if today in path and original and today not in state["invalid"].get(code, []):
+                move = D(path[today]["price"]) / D(original["price"]) - 1
                 check.append(
                     {
                         "code": code,
@@ -244,6 +247,18 @@ def report(result: Json, state: Json) -> None:
             f"{x['basis']['name']} {x['basis']['strength']}。" + x["decision"] + "。"
             for x in discovery
         )
+    if result["calendar_gaps"]:
+        message = (
+            "参照日历冲突, 待核实 " + "、".join(result["calendar_gaps"]) + ", 受影响差额未知。"
+        )
+        daily.append(message)
+        week.append(message)
+    if result["basis_gaps"]:
+        message = "价格口径不可比, 仅保留价格观察, 受影响净额与差额未知。涉及 " + "、".join(
+            result["basis_gaps"]
+        )
+        daily.append(message)
+        week.append(message)
     if days:
         end = days[-1]
         result["comparison"] = comparison(account["curves"], end, days[0])

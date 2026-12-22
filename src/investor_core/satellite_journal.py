@@ -122,6 +122,15 @@ def live(root: Path, state: Json, end: date) -> Json:
     return raw
 
 
+def quote_basis(raw: Json, code: str) -> str:
+    series = raw["paths"][code]
+    if price_only(raw, code):
+        return "ETF_PRICE_ONLY"
+    # visible() requires distributions and reinvests UNIT_NAV before ingestion.
+    basis = series.get("basis", "TOTAL_RETURN")
+    return "TOTAL_RETURN" if basis == "UNIT_NAV" else str(basis)
+
+
 def ingest(state: Json, raw: Json, radar: Json, cut: datetime, timely: bool) -> None:
     today = str(cut.date())
     days = state["days"]
@@ -133,7 +142,17 @@ def ingest(state: Json, raw: Json, radar: Json, cut: datetime, timely: bool) -> 
     extra = [d for d in sessions if d > days[-1]]
     if extra and days[-1] not in sessions and sessions[0] > days[-1]:
         raise ValueError("研究断档, 需补入覆盖上次端点的参照日历")
-    days.extend(extra)
+    # Only the reference can confirm a session. A domestic quote without
+    # its reference is evidence of a possible hole, not a trading day.
+    holidays = state.setdefault("holidays", [])
+    holidays[:] = sorted(set(holidays).union(raw.get("holidays", [])))
+    days[:] = sorted(set(days).union(d for d in sessions if d >= days[0] and d not in holidays))
+    possible = set(state.get("calendar_gaps", []))
+    for points in radar["paths"].values():
+        possible.update(d for d in points if days[0] <= d <= days[-1])
+    state["calendar_gaps"] = sorted(
+        d for d in possible.difference(days, holidays) if date.fromisoformat(d).weekday() < 5
+    )
     if raw["mode"] == "PUBLIC":
         watch = state.setdefault("public_watch", {})
         for f in raw.get("funds", []):
@@ -145,18 +164,31 @@ def ingest(state: Json, raw: Json, radar: Json, cut: datetime, timely: bool) -> 
     for code, path in radar["paths"].items():
         marks = state["marks"].setdefault(code, {})
         fills = state["fills"].setdefault(code, {})
-        for d in days:
-            if d not in path:
+        basis = quote_basis(raw, code)
+        for d in path:
+            if d < days[0] or d > days[-1]:
                 continue
-            point = path[d]
+            point = {**path[d], "basis": basis}
+            if basis != "TOTAL_RETURN" and d in fills:
+                # A price-only feed cannot restate a verified historical total return.
+                continue
             if d in marks and clock(point["known_at"]) < clock(marks[d]["known_at"]):
                 continue
             marks[d] = point
+            if basis != "TOTAL_RETURN":
+                state.setdefault("price_observations", {}).setdefault(code, {}).setdefault(d, point)
             # Missing observations first received later must not drive an old exit.
-            fills.setdefault(d, {**point, "known_at": cut.isoformat()})
+            if basis == "TOTAL_RETURN":
+                fills.setdefault(d, {**point, "known_at": cut.isoformat()})
             if d in state["invalid"].get(code, []):
                 state["invalid"][code].remove(d)
-        if timely and today in path and today not in state["decisions"]:
+        if (
+            timely
+            and today in path
+            and today not in state["decisions"]
+            and not state["calendar_gaps"]
+            and basis == "TOTAL_RETURN"
+        ):
             state["decision_days"].setdefault(code, []).append(today)
     for code, series in raw["paths"].items():
         for d in series.get("conflicts", []):
@@ -170,6 +202,16 @@ def ingest(state: Json, raw: Json, radar: Json, cut: datetime, timely: bool) -> 
             if t and not at_cut(t, cut):
                 continue
             state["channels"].setdefault(f["code"], {})[today] = t
+        # The first close owns the exit decision. A later correction may
+        # change valuations and future decisions, never this information set.
+        for code in {s["code"] for s in state["signals"]}:
+            state.setdefault("views", {}).setdefault(code, {})[today] = {
+                d: point["price"]
+                for d in days[-(RULES["horizon"] + 1) :]
+                if (point := state["marks"].get(code, {}).get(d))
+                and point.get("basis", "TOTAL_RETURN") == "TOTAL_RETURN"
+                and d not in state["invalid"].get(code, [])
+            }
 
 
 def decide(state: Json, brief: Json, radar: Json, today: str, ref: str) -> Json:
@@ -187,7 +229,8 @@ def decide(state: Json, brief: Json, radar: Json, today: str, ref: str) -> Json:
                     "id": version_key(identity),
                     "fund": f,
                     "modes": r["signals"],
-                    "blocked": found["tools"][code]["blocked"],
+                    "blocked": found["tools"][code]["blocked"]
+                    or ("参照日历冲突" if state.get("calendar_gaps") else None),
                     "allocation": {},
                     "start_price": radar["paths"][code][today]["price"],
                     "basis": r,
@@ -317,6 +360,8 @@ def run(
             "today": today,
             "status": status,
             "portfolio": portfolio,
+            "holidays": raw.get("holidays", []),
+            "quote_basis": {c: quote_basis(raw, c) for c in radar["paths"]},
             "paths": {
                 c: {d: {k: v for k, v in row.items() if k != "known_at"} for d, row in path.items()}
                 for c, path in radar["paths"].items()
@@ -380,6 +425,12 @@ def run(
         "previous": previous.get("record"),
         "brief": brief,
         "projection": account,
+        "calendar_gaps": state.get("calendar_gaps", []),
+        "basis_gaps": {
+            c: [d for d, p in marks.items() if p.get("basis", "TOTAL_RETURN") != "TOTAL_RETURN"]
+            for c, marks in state["marks"].items()
+            if any(p.get("basis", "TOTAL_RETURN") != "TOTAL_RETURN" for p in marks.values())
+        },
         "original": state["decisions"].get(today),
         "revision": proposal if current else None,
         "profile": "仅本地索引, 跨会话持久性未验证",
