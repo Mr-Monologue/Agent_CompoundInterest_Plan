@@ -707,6 +707,37 @@ def main() -> None:
     ):
         parser.error("--compare-to needs a personal discovery question and --fund")
     if args.command == "research-brief" and args.question:
+        from investor_core.satellite_daily import QUESTION
+        from investor_core.satellite_daily import brief as satellite_brief
+
+        if args.question.strip().rstrip("?\uff1f").replace("\uff0c", ",") == QUESTION:
+            if (
+                args.fund
+                or args.record_advice
+                or args.track_advice
+                or args.batch_only
+                or args.collect_product_pages
+                or args.weekly_packet
+                or args.start
+            ):
+                parser.error("Market discovery uses fixed windows and no directed orders or funds")
+            try:
+                result = satellite_brief(
+                    args.end,
+                    args.research_state_dir or Path(".recovery/s02"),
+                    args.quotes,
+                    personal_packet_path(args.personal) if args.personal else None,
+                    args.previous,
+                )
+            except (ValueError, KeyError, TypeError, OSError, ArithmeticError) as exc:
+                parser.exit(2, f"Invalid market evidence: {exc}\n")
+            print(
+                json.dumps(result, ensure_ascii=False, indent=2)
+                if args.json
+                else result["display_text"]
+            )
+            return
+
         from investor_core.exit_monitor import daily, question_index
 
         index = question_index(args.question)
