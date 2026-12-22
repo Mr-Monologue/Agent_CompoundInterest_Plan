@@ -243,7 +243,12 @@ def _scenario(
     return {
         "orders": orders,
         "remaining_fraction": str(remaining),
-        "wrong_exits_90d": sum(Decimal(r["vs_hold_cny"]) < 0 for r in evaluated),
+        "evaluated_exits_90d": len(evaluated),
+        "pending_exits_90d": sum(r["status"] == "PENDING" for r in reviews),
+        "missing_exits_90d": sum(r["status"] == "UNKNOWN" for r in reviews),
+        "wrong_exits_90d": sum(Decimal(r["vs_hold_cny"]) < 0 for r in evaluated)
+        if evaluated
+        else None,
         "unrated_exits_90d": len(reviews) - len(evaluated),
         "missed_rebound_90d_cny": money(rebound) if evaluated else None,
         "mode": mode,
@@ -320,6 +325,16 @@ def replay(
     }
 
 
+def review_summary(row: Json) -> str:
+    wrong = row["wrong_exits_90d"]
+    errors = "错误退出未判定" if wrong is None else f"错误退出 {wrong} 次"
+    return (
+        f"90 日复盘 已评价 {row['evaluated_exits_90d']} 次, "
+        f"未到期 {row['pending_exits_90d']} 次, 缺数 {row['missing_exits_90d']} 次, "
+        f"{errors}, 错过反弹 (不含费) {row['missed_rebound_90d_cny'] or '不适用'}"
+    )
+
+
 def render(report: Json) -> str:
     lines = [
         f"001532 历史退出模拟 {report['start']} 至 {report['end']} 共 {report['points']} 个净值",
@@ -359,11 +374,7 @@ def render(report: Json) -> str:
                 f"  {order['nav_day']} 模拟退出原份额的 {order['fraction']}, "
                 f"净收 {order['net_cny']} 元"
             )
-        lines.append(
-            f"  90 日错误退出 {row['wrong_exits_90d']} 次, "
-            f"未到期或缺数 {row['unrated_exits_90d']} 次, "
-            f"错过反弹 {row['missed_rebound_90d_cny'] or '不适用'}"
-        )
+        lines.append("  " + review_summary(row))
         if row["peak_profit_retained_pct"] is not None:
             lines.append(
                 f"  净收益 {row['profit_cny']} 元, 相对峰值盈利保留 "

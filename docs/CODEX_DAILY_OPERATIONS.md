@@ -438,9 +438,9 @@ investor-assistant research-brief --personal data/daily.json --question "今天�
 个人包可在原有字段旁加入 `exit_positions`。以下仅为合成示例，文件放本地 data/。
 ```json
 {"exit_positions":[{"code":"999999","role":"core","source":"synthetic","rows":[
-  {"date":"2025-01-02","nav":"1","buy":"100","benchmark":"100"},
+  {"date":"2025-01-02","nav":"1","buy":"100","fee":"0","benchmark":"100"},
   {"date":"2025-01-03","nav":"1.25","buy":"20","fee":"0.1"},
-  {"date":"2025-01-06","nav":"0.6","split":"2","dividend":"0.05","sell":"15","benchmark":"103"}
+  {"date":"2025-01-06","nav":"0.6","split":"2","dividend":"0.05","sell":"15","fee":"0","benchmark":"103"}
 ]}]}
 ```
 
@@ -463,3 +463,9 @@ investor-assistant research-brief --personal data/daily.json --question "今天�
   仅事后回放。用上次 JSON 的 seen 去重。同日多项触发合成一条，历史记录仍可读。
   持仓可附 receipts 数组，用事件 id、回执日期 on 与 source 标记已有提醒记录。
   未提供收件证据时不得声称已提醒。个人包、回执、快照和检查输出不要提交。
+
+
+清仓保留历史提醒，重买重新计算峰值和持有期。跨次补查请传上次 JSON 作为
+`--previous`，并提供检查间的完整路径。买入、追加、赎回每笔都需填写 fee，确认免收费
+填写 0。缺省或 null 时，依赖该费用的个人损益和退出判断未知，产品情景仍单独展示。
+90 日复盘分列已评价、未到期和缺数次数；无有效样本时错误退出为未判定。

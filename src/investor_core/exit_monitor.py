@@ -18,6 +18,7 @@ from investor_core.exit_replay import (
     path_metrics,
     public_series,
     replay,
+    review_summary,
     trend_broken,
 )
 from investor_core.personal_brief import Json, load, money
@@ -91,6 +92,7 @@ def position(item: Json, end: date, previous: Json | None = None) -> Json:
     path: dict[date, D] = {}
     series: list[D] = []
     events: list[Json] = []
+    missing_fee: date | None = None
     prior: set[str] = set()
     last: date | None = None
     known: date | None = None
@@ -109,13 +111,20 @@ def position(item: Json, end: date, previous: Json | None = None) -> Json:
             raise ValueError("净值日或可知日顺序无效")
         if disclosed > end:
             continue
+        if last is None and previous:
+            # Recompute overlapping history. Earlier batches may have left the input window.
+            events.extend(
+                {**event, "new": False}
+                for event in previous.get("events", [])
+                if date.fromisoformat(event["date"]) < day
+            )
         if shares and last and (day - last).days > 11:
             raise ValueError("缺少连续持有路径")
         last, known = day, disclosed
         digest.update(json.dumps(row, sort_keys=True).encode())
         nav = number(row["nav"], positive=True)
         buy, sell = number(row.get("buy", 0)), number(row.get("sell", 0))
-        fee = number(row.get("fee", 0))
+        fee = number(row["fee"]) if row.get("fee") is not None else None
         split = number(row.get("split", 1), positive=True)
         dividend = number(row.get("dividend", 0))
         if not isinstance(row.get("reinvest", False), bool):
@@ -127,7 +136,8 @@ def position(item: Json, end: date, previous: Json | None = None) -> Json:
                 raise ValueError("缺少期初份额")
             if not buy:
                 continue
-            path, series, prior, events = {}, [], set(), []
+            path, series, prior = {}, [], set()
+            missing_fee = None
             index = peak = D(1)
             pnl = peak_pnl = drawdown = D(0)
             base = number(row["benchmark"], positive=True) if "benchmark" in row else None
@@ -140,13 +150,18 @@ def position(item: Json, end: date, previous: Json | None = None) -> Json:
             index *= 1 + gain / before
             if row.get("reinvest"):
                 shares += income / nav
-        if sell > shares or fee >= (shares + buy) * nav:
+        if sell > shares or (fee is not None and fee >= (shares + buy) * nav):
             raise ValueError("赎回超出份额或费用无效")
+        if (buy or sell) and fee is None and missing_fee is None:
+            missing_fee = day
         if fee:
             index *= 1 - fee / ((shares + buy) * nav)
             pnl -= fee
         shares += buy - sell
         before = shares * nav
+        # Keep share accounting for a later close, but never evaluate an unpriced batch.
+        if missing_fee:
+            continue
         path[day] = index
         series.append(index)
         peak = max(peak, index)
@@ -180,15 +195,21 @@ def position(item: Json, end: date, previous: Json | None = None) -> Json:
             )
             seen.add(key)
         prior = set(reasons)
-    if not path or not shares or not last:
+    if not last:
         raise ValueError("缺少在持批次及净值")
+    history_fields = {"code": code, "through": str(last), "events": events, "seen": sorted(seen)}
+    if missing_fee:
+        return {**history_fields, "status": "UNKNOWN", "reason": f"{missing_fee} 交易费用未知"}
+    if not path:
+        raise ValueError("缺少在持批次及净值")
+    if not shares:
+        return {**history_fields, "status": "CLOSED", "shares": "0", "current": []}
     return {
-        "code": code,
+        **history_fields,
         "role": role,
         "source": item["source"],
         "market_sources": item.get("market_sources", []),
         "evidence_kind": item.get("evidence_kind", "MANUAL_UNVERIFIED"),
-        "through": str(last),
         "status": "STALE" if (end - last).days > 4 else "OBSERVED",
         "shares": str(shares),
         "value_cny": money(before),
@@ -198,8 +219,6 @@ def position(item: Json, end: date, previous: Json | None = None) -> Json:
         "time_weighted": {**path_metrics(path, D(1)), "max_drawdown_pct": money(drawdown * 100)},
         "current": sorted(prior),
         "review": _action(prior) if (end - last).days <= 4 else "无法判定",
-        "events": events,
-        "seen": sorted(seen),
         "benchmark_status": "OBSERVED" if benchmark else "UNKNOWN",
         "thesis_status": "INVALID" if invalid else "未证实失效",
     }
@@ -332,11 +351,8 @@ def _product_answer(report: Json, question: int) -> list[str]:
                 f"{LABELS[mode]} {order['signal']['date']} 净值触发, "
                 f"假设 {order['nav_day']} 计价退出原份额的 {order['fraction']}。"
             )
-        if question == 3 and row["orders"]:
-            lines.append(
-                f"90 日内错过反弹金额 (不含费) {row['missed_rebound_90d_cny'] or '窗口未满'}, "
-                f"90 日期末落后持有 {row['wrong_exits_90d']} 次。"
-            )
+        if question == 3:
+            lines.append(review_summary(row))
         if row["status"] == "PENDING":
             lines.append(f"{row['signal']['date']} 触发, 尚缺后续净值。")
         lines.append(
@@ -366,19 +382,22 @@ def daily(
     for p in positions:
         if p["status"] == "UNKNOWN":
             lines.append(f"{p['code']} 无法判定, {p['reason']}。")
-            continue
-        giveback = p["profit_giveback_pct"]
-        lines.append(
-            f"{p['code']} 截至 {p['through']} {p['review']}, "
-            f"历史路径末端 {', '.join(p['current']) or '未触发'}, 盈利回吐 "
-            + (f"{giveback}%" if giveback else "不适用")
-        )
-        if p["benchmark_status"] == "UNKNOWN":
-            lines.append("缺少同期基准, 无法核实机会成本。")
-        delivered = sum(event["status"] == "已提醒" for event in p["events"])
+        elif p["status"] == "CLOSED":
+            lines.append(f"{p['code']} 已清仓。")
+        else:
+            giveback = p["profit_giveback_pct"]
+            lines.append(
+                f"{p['code']} 截至 {p['through']} {p['review']}, "
+                f"历史路径末端 {', '.join(p['current']) or '未触发'}, 盈利回吐 "
+                + (f"{giveback}%" if giveback else "不适用")
+            )
+            if p["benchmark_status"] == "UNKNOWN":
+                lines.append("缺少同期基准, 无法核实机会成本。")
+        events = p.get("events", [])
+        delivered = sum(event["status"] == "已提醒" for event in events)
         if delivered:
             lines.append(f"有回执记录的历史提醒 {delivered} 次。")
-        for event in p["events"]:
+        for event in events:
             if event["new"]:
                 lines.append(f"{event['date']} {event['status']} {', '.join(event['reasons'])}")
     result: Json = {
