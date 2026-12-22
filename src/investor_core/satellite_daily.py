@@ -69,7 +69,7 @@ def context(packet: Path | None, end: date) -> Json:
     }
 
 
-def observation(raw: Json, cut: datetime, portfolio: Json) -> Json:
+def observation(raw: Json, cut: datetime, portfolio: Json, *, replay: bool = True) -> Json:
     if raw["mode"] not in {"PUBLIC", "SYNTHETIC", "HISTORICAL"} or raw["reference"] != REFERENCE:
         raise ValueError("未知样本类型或参照")
     radar = sense(raw, cut)
@@ -97,7 +97,8 @@ def observation(raw: Json, cut: datetime, portfolio: Json) -> Json:
         return result
     found = candidates(raw, radar, cut, portfolio)
     result["screen"] = found
-    result["review"] = evaluate(raw, radar, original_context, cut)
+    if replay:
+        result["review"] = evaluate(raw, radar, original_context, cut)
     result["market"]["basis"] = raw.get("basis", "样本给定")
     result["market"]["calendar_basis"] = raw.get("calendar_basis", "样本交易日")
     result["market"]["currency"] = "CNY"

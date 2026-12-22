@@ -709,8 +709,47 @@ def main() -> None:
     if args.command == "research-brief" and args.question:
         from investor_core.satellite_daily import QUESTION
         from investor_core.satellite_daily import brief as satellite_brief
+        from investor_core.satellite_journal import DAILY, WEEK
+        from investor_core.satellite_journal import run as continuous
 
-        if args.question.strip().rstrip("?\uff1f").replace("\uff0c", ",") == QUESTION:
+        query = args.question.strip().rstrip("?\uff1f").replace("\uff0c", ",")
+        if query.replace("、", ",") in {DAILY, WEEK.replace("、", ","), "本周影子复盘"}:
+            if (
+                args.previous
+                or args.start
+                or args.fund
+                or args.batch_only
+                or args.record_advice
+                or args.track_advice
+                or args.collect_product_pages
+                or args.weekly_packet
+            ):
+                parser.error("S03 automatically resumes its own shadow account")
+            try:
+                result = continuous(
+                    args.research_state_dir or Path(".recovery/s03"),
+                    args.end,
+                    args.quotes,
+                    personal_packet_path(args.personal) if args.personal else None,
+                    query.replace("、", ",") != DAILY,
+                )
+            except (
+                ValueError,
+                KeyError,
+                TypeError,
+                OSError,
+                ArithmeticError,
+                httpx.HTTPError,
+            ) as exc:
+                parser.exit(2, f"S03: {exc}\n")
+            print(
+                json.dumps(result, ensure_ascii=False, indent=2)
+                if args.json
+                else result["display_text"]
+            )
+            return
+
+        if query == QUESTION:
             if (
                 args.fund
                 or args.record_advice

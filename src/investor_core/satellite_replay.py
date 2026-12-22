@@ -124,7 +124,15 @@ def compare(days: list[str], old: Json, new: Json, fund: Json, original: Json) -
     }
 
 
-def experiment(days: list[str], path: Json, f: Json, style: str) -> Json:
+def experiment(
+    days: list[str],
+    path: Json,
+    f: Json,
+    style: str,
+    *,
+    decisions: set[str] | None = None,
+    channels: Json | None = None,
+) -> Json:
     """days[0] is the signal. Decisions can only see released observations."""
     t = f["terms"]
     buy = lag(t)
@@ -149,6 +157,11 @@ def experiment(days: list[str], path: Json, f: Json, style: str) -> Json:
     cutoff = buy + HORIZON
     last = min(len(days) - 1, cutoff)
     for i, day in enumerate(days):
+        # Finalised receivables are independent of the instrument's later prices.
+        # An open position or a new fill still needs its own verified price.
+        if decisions is not None and day not in path and (i == buy or units):
+            last = min(last, i - 1)
+            break
         cash += receivable.pop(i, D(0))
         action = ""
         if i == 0:
@@ -160,14 +173,21 @@ def experiment(days: list[str], path: Json, f: Json, style: str) -> Json:
             action = "买入计价"
         if i == confirmed:
             action = "确认持有"
-        price = D(path[day]["price"])
+        price = D(path[day]["price"]) if day in path else D(0)
         if pending and i == pending[0]:
+            sale_terms = t
+            if channels is not None:
+                updates = [d for d in channels if d <= day]
+                if updates:
+                    sale_terms = channels[max(updates)]
+
             _, qty, reason = pending
             rejection = (
-                "渠道过期"
-                if day > t.get("until", "9999-12-31")
-                else redemption_block(t, units, qty)
+                gate({**f, "terms": sale_terms}, day, redeem=True) if channels is not None else None
             )
+            if day > t.get("until", "9999-12-31"):
+                rejection = "渠道过期"
+            rejection = rejection or redemption_block(sale_terms, units, qty)
             if rejection:
                 rejected.append(
                     {
@@ -181,11 +201,11 @@ def experiment(days: list[str], path: Json, f: Json, style: str) -> Json:
                 action = f"退出受阻, {rejection}"
             else:
                 gross = qty * price
-                fee = gross * D(t["sell_fee"])
+                fee = gross * D(sale_terms["sell_fee"])
                 fees += fee
                 units -= qty
                 net = gross - fee
-                release = i + t["confirm"] + t["settle"]
+                release = i + sale_terms["confirm"] + sale_terms["settle"]
                 if release == i:
                     cash += net
                 else:
@@ -222,7 +242,13 @@ def experiment(days: list[str], path: Json, f: Json, style: str) -> Json:
             and rejected[-1]["day"] < day
             and rejected[-1]["reason"] != "渠道过期"
         )
-        if units and pending is None and i >= confirmed and may_request:
+        if (
+            units
+            and pending is None
+            and i >= confirmed
+            and may_request
+            and (decisions is None or day in decisions or i + lag(t) >= cutoff)
+        ):
             # A decision cannot use late pricing. A previously submitted order still settles.
             visible = []
             for offset, observed in enumerate(series):
@@ -263,11 +289,18 @@ def experiment(days: list[str], path: Json, f: Json, style: str) -> Json:
                 "trade": money(value),
             }
         )
+        if decisions is not None:
+            history[-1].update(market=money(units * price), fees=money(fees))
+            if i == 1:
+                history[-1]["action"] = "申请 / " + history[-1]["action"]
         if i >= cutoff and not units and not receivable:
             break
     for order in exits:
         at = days.index(order["pricing"])
         after = days[at : at + 21]
+        if decisions is not None:
+            first_missing = next((n for n, d in enumerate(after) if d not in path), len(after))
+            after = after[:first_missing]
         qty = D(order["units"])
         net = D(order["net"])
         order["wrong_20"] = (
@@ -292,6 +325,8 @@ def experiment(days: list[str], path: Json, f: Json, style: str) -> Json:
             },
         )
     blocked = bool(rejected)
+    gap = days[len(history)] if len(history) < len(days) and last < cutoff else None
+    complete = last == cutoff and not blocked
     final = D(history[last]["trade"])
     return {
         "style": style,
@@ -299,14 +334,15 @@ def experiment(days: list[str], path: Json, f: Json, style: str) -> Json:
         "exits": exits,
         "fees": money(fees),
         "application": days[1] if len(days) > 1 else None,
-        "pricing": days[buy] if len(days) > buy else None,
-        "confirmation": days[confirmed] if len(days) > confirmed else None,
+        "pricing": days[buy] if len(history) > buy else None,
+        "confirmation": days[confirmed] if len(history) > confirmed else None,
         "principal": money(STAKE),
         "account_principal": money(CAPITAL),
         "account_end": history[last]["equity"],
         "horizon_end": days[last],
-        "realized_double": final >= 2 * STAKE if len(days) > cutoff and not blocked else None,
-        "horizon_complete": len(days) > cutoff and not blocked,
+        "realized_double": final >= 2 * STAKE if complete else None,
+        "horizon_complete": complete,
+        **({"gap_on": gap} if gap else {}),
         "exit_blocked": blocked,
         "blocked_orders": rejected,
         "days_to_double": doubled,
@@ -451,7 +487,7 @@ def summary(trials: list[Json]) -> Json:
         )
         for style in RULES["exit"]:
             runs = [
-                {**r, "gap": bool(t.get("gap_on"))}
+                {**r, "gap": bool(r.get("gap_on", t.get("gap_on")))}
                 for t in matches
                 for r in t["runs"]
                 if r["style"] == style

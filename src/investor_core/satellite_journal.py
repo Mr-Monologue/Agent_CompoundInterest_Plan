@@ -1,0 +1,394 @@
+"""Request-driven S03 journal. One immutable commit per distinct observation."""
+
+from __future__ import annotations
+
+from datetime import date, datetime, time
+from decimal import Decimal as D
+from pathlib import Path
+from uuid import uuid4
+
+from investor_core.personal_advice import save_once, version_key
+from investor_core.personal_brief import Json, load
+from investor_core.personal_discovery import LOCAL
+from investor_core.satellite_account import POLICY, project
+from investor_core.satellite_daily import context, observation
+from investor_core.satellite_radar import (
+    RULES,
+    at_cut,
+    clock,
+    gate,
+    portfolio_at,
+    price_only,
+    sense,
+)
+from investor_core.satellite_sources import REFERENCE, Feed
+from investor_core.satellite_value import report
+
+DAILY = "今天市场有什么变化,有没有新机会,昨天的判断怎么样"
+WEEK = "这周发现了什么、做对和做错了什么、相对不操作和定投差多少钱、下周最值得核查什么"
+
+
+def lock_policy(raw: Json, cut: datetime) -> Json:
+    plan = raw.get("shadow_plan", {}) if raw["mode"] != "PUBLIC" else {}
+    if plan and (not plan.get("known_at") or not at_cut(plan, cut)):
+        plan = {}
+    ranks = plan.get("priority", []) if raw["mode"] == "SYNTHETIC" else []
+    if len(set(ranks)) != len(ranks):
+        raise ValueError("模拟排序重复")
+    regular = plan.get("regular")
+    if regular:
+        f = raw.get("original", {})
+        t = f.get("terms")
+        amount = D(str(regular["amount"]))
+        if amount <= 0 or regular["dates"] != sorted(set(regular["dates"])):
+            raise ValueError("定投预算无效")
+        if (
+            regular["code"] != f.get("code")
+            or not at_cut(f, cut)
+            or not t
+            or not at_cut(t, cut)
+            or gate({**f, "price_only": price_only(raw, f["code"])}, str(cut.date()), amount)
+        ):
+            regular = None
+        else:
+            regular = {**regular, "instrument": f}
+    return {**POLICY, "priority": ranks, "dca": regular, "plan_at": plan.get("known_at")}
+
+
+def open_book(root: Path) -> tuple[Json, Json]:
+    """Atomic append-only index lives outside the account, so a lost directory is detectable."""
+    index = root.parent / ("." + root.name + "-s03-index")
+    commits = sorted(index.glob("*.json"))
+    if not commits:
+        if (root / "records").exists() and not (root / "initial.json").exists():
+            raise ValueError("研究断档, 缺少账户标识")
+        if (root / "initial.json").exists() and not (index / "pending").exists():
+            raise ValueError("研究断档, 缺少索引, 不自动重开")
+        if (index / "pending").exists() and not (root / "initial.json").exists():
+            raise ValueError("研究断档, 首次写入中断, 请恢复初始账户")
+        return {}, {}
+    if len(commits) != int(commits[-1].stem):
+        raise ValueError("研究断档, 记录序号不连续")
+    head = load(commits[-1])
+    try:
+        value = load(root / "records" / (head["id"] + ".json"))
+        initial = load(root / "initial.json")
+        if version_key(value) != head["id"] or value["state"]["account"] != initial["account"]:
+            raise ValueError("研究断档, 账户记录不一致")
+        if version_key(initial) != value["state"]["initial"]:
+            raise ValueError("事前规则已改变")
+        result = value["result"]
+        if result["sequence"] != len(commits) or result["mode"] != initial["mode"]:
+            raise ValueError("研究断档, 索引与账户不符")
+        stored = root / "reports" / Path(result["record"]).name
+        if save_once(stored, result) != result:
+            raise ValueError("研究断档, 报告被修改")
+        evidence = load(root / "snapshots" / (value["result"]["evidence_id"] + ".json"))
+        if version_key(evidence) != value["result"]["evidence_id"]:
+            raise ValueError("证据已改变")
+    except OSError as exc:
+        raise ValueError("研究断档, 请恢复原账户、索引和证据, 不自动重开") from exc
+    return value["state"], value["result"]
+
+
+def publish(root: Path, state: Json, result: Json) -> None:
+    index = root.parent / ("." + root.name + "-s03-index")
+    value = {"state": state, "result": result}
+    key = version_key(value)
+    save_once(root / "records" / (key + ".json"), value)
+    pointer = {"id": key}
+    if save_once(index / f"{result['sequence']:08}.json", pointer) != pointer:
+        raise ValueError("已有新版本, 请重新读取")
+
+
+def live(root: Path, state: Json, end: date) -> Json:
+    feed = Feed(root)
+    raw = feed.market(end)
+    radar = sense(raw, datetime.now(LOCAL))
+    if radar["leaders"]:
+        feed.discover(raw, [r["code"] for r in radar["leaders"]], end)
+        # Only previously public instruments. Never query a private holding.
+        for code in sorted(set(state.get("public_watch", {})) - raw["paths"].keys()):
+            raw["paths"][code] = feed.prices(code, end)
+    raw["usage"] = {
+        **raw.get("usage", {}),
+        "requests": feed.calls,
+        "hits": feed.hits,
+        "limit": feed.limit,
+        "cost": "公开只读, 未采购",
+        "timeout_s": 15,
+    }
+    raw["captured_at"] = datetime.now(LOCAL).isoformat()
+    return raw
+
+
+def ingest(state: Json, raw: Json, radar: Json, cut: datetime, timely: bool) -> None:
+    today = str(cut.date())
+    days = state["days"]
+    if not days and not timely:
+        return
+    sessions = [d for d in radar["sessions"] if d < today or timely]
+    if not days:
+        days.append(today)
+    extra = [d for d in sessions if d > days[-1]]
+    if extra and days[-1] not in sessions and sessions[0] > days[-1]:
+        raise ValueError("研究断档, 需补入覆盖上次端点的参照日历")
+    days.extend(extra)
+    if raw["mode"] == "PUBLIC":
+        watch = state.setdefault("public_watch", {})
+        for f in raw.get("funds", []):
+            watch[f["code"]] = today
+        if len(days) > RULES["horizon"]:
+            state["public_watch"] = {
+                c: d for c, d in watch.items() if d >= days[-RULES["horizon"] - 1]
+            }
+    for code, path in radar["paths"].items():
+        marks = state["marks"].setdefault(code, {})
+        fills = state["fills"].setdefault(code, {})
+        for d in days:
+            if d not in path:
+                continue
+            point = path[d]
+            if d in marks and clock(point["known_at"]) < clock(marks[d]["known_at"]):
+                continue
+            marks[d] = point
+            # Missing observations first received later must not drive an old exit.
+            fills.setdefault(d, {**point, "known_at": cut.isoformat()})
+            if d in state["invalid"].get(code, []):
+                state["invalid"][code].remove(d)
+        if timely and today in path and today not in state["decisions"]:
+            state["decision_days"].setdefault(code, []).append(today)
+    for code, series in raw["paths"].items():
+        for d in series.get("conflicts", []):
+            if d in days and d not in state["invalid"].setdefault(code, []):
+                state["invalid"][code].append(d)
+    if timely and today not in state["decisions"]:
+        for f in [*raw.get("funds", []), raw.get("original")]:
+            if not f or not at_cut(f, cut):
+                continue
+            t = f.get("terms")
+            if t and not at_cut(t, cut):
+                continue
+            state["channels"].setdefault(f["code"], {})[today] = t
+
+
+def decide(state: Json, brief: Json, radar: Json, today: str, ref: str) -> Json:
+    found = brief["screen"]
+    actions = []
+    for r in radar["all"]:
+        if not r["signals"]:
+            continue
+        for f in found["admitted"].get(r["code"], []):
+            code = f["code"]
+            identity = {"day": today, "code": code, "proxy": r["code"], "rules": state["initial"]}
+            actions.append(
+                {
+                    **identity,
+                    "id": version_key(identity),
+                    "fund": f,
+                    "modes": r["signals"],
+                    "blocked": found["tools"][code]["blocked"],
+                    "allocation": {},
+                    "start_price": radar["paths"][code][today]["price"],
+                    "basis": r,
+                    "rules": RULES,
+                    "evidence": ref,
+                    "cutoff": brief["cutoff"],
+                    "evaluation": "信号后60个参照日价格, 计价后60日净额, 退出后20日复核",
+                }
+            )
+    return {
+        "day": today,
+        "cutoff": brief["cutoff"],
+        "evidence": ref,
+        "version": state["initial"],
+        "id": version_key({"policy": state["initial"], "day": today}),
+        "signals": [s["id"] for s in actions],
+        "orders": actions,
+        "observations": brief["observations"],
+        "alternatives": ["保留现金", "既有定投", "移动止盈", "分批兑现"],
+        "holdings": brief.get("price_impact"),
+        "core_alerts": [
+            {"code": r["code"], "reason": r["strength"] + " " + r["return5"] + "%"}
+            for r in radar["all"]
+            if r["code"] in brief.get("held", [])
+        ],
+        "cash_control": RULES["principal"],
+        "no_action": [x["decision"] for x in brief["observations"]] if not actions else [],
+        "cost_basis": "下一共同收盘比较等值2000元的价格变化, 未计费用分红",
+        "invalidation": RULES["invalidate"],
+        "review": "下次共同收盘核对相对强弱、披露和可受理性",
+    }
+
+
+def run(
+    root: Path,
+    end: date,
+    quotes: Path | None = None,
+    personal: Path | None = None,
+    weekly: bool = False,
+) -> Json:
+    root = root.resolve()
+    state, previous = open_book(root)
+    if weekly:
+        if not previous:
+            raise ValueError("无可回读账户, 未生成周报")
+        return {**previous, "display_text": previous["weekly_text"]}
+    if previous and not quotes and previous["mode"] != "PUBLIC":
+        raise ValueError("禁止混用账户, 未联网")
+    if previous and bool(personal) != previous.get("uses_personal", False):
+        raise ValueError("请保持原账户持仓输入类型")
+    if not quotes and end != datetime.now(LOCAL).date():
+        raise ValueError("不能补造往日公开判断")
+    raw = load(quotes) if quotes else live(root, state, end)
+    cut = min(clock(raw["captured_at"]), datetime.combine(end, time.max, LOCAL))
+    today = str(cut.date())
+    mode = ("PUBLIC_REPLAY" if quotes else "PUBLIC") if raw["mode"] == "PUBLIC" else raw["mode"]
+    if previous and (mode != previous["mode"] or cut < clock(previous["cutoff"])):
+        raise ValueError("禁止混用账户或乱序写入")
+    if raw["mode"] == "PUBLIC" and cut < clock(raw["captured_at"]):
+        raise ValueError("事后公开目录不可前移")
+    portfolio = (
+        context(personal, cut.date())
+        if personal
+        else raw.get("sample", {})
+        if mode == "SYNTHETIC"
+        else {}
+    )
+    portfolio = portfolio_at(portfolio, cut)
+    packet = {"raw": raw, "context": portfolio, "cutoff": cut.isoformat()}
+    key = version_key(packet)
+    radar = sense(raw, cut)
+    brief = observation(raw, cut, portfolio, replay=False)
+    brief["held"] = portfolio.get("held", [])
+    valuation = radar["sessions"][-1] if radar["sessions"] else None
+    closed = cut.weekday() >= 5 or today in raw.get("holidays", [])
+    timely = not closed and not radar.get("blocked") and valuation == today and cut.hour >= 15
+    status = (
+        "收盘"
+        if timely
+        else radar.get("blocked")
+        or (
+            "休市"
+            if cut.weekday() >= 5 or today in raw.get("holidays", [])
+            else "收盘未到或披露迟到"
+        )
+    )
+    if not radar["sessions"] and raw.get("gaps"):
+        status = "断网或行情不可用"
+    if REFERENCE in radar["gaps"] and radar["gaps"][REFERENCE] == "来源冲突":
+        status = "参照来源冲突"
+    if not state:
+        initial = save_once(
+            root / "initial.json",
+            {
+                "account": uuid4().hex,
+                "mode": mode,
+                "policy": lock_policy(raw, cut),
+                "opened_at": cut.isoformat(),
+            },
+        )
+        if initial["mode"] != mode or clock(initial["opened_at"]) > cut:
+            raise ValueError("未完成首条记录, 请恢复原输入")
+        save_once(
+            root.parent / ("." + root.name + "-s03-index") / "pending",
+            {"initial": version_key(initial)},
+        )
+        state = {
+            "account": initial["account"],
+            "initial": version_key(initial),
+            "policy": initial["policy"],
+            "signals": [],
+            "decisions": {},
+            "days": [],
+            "marks": {},
+            "fills": {},
+            "invalid": {},
+            "decision_days": {},
+            "channels": {},
+            "events": [],
+        }
+    if any(state["policy"].get(k) != v for k, v in POLICY.items()):
+        raise ValueError("规则版本不一致")
+    # Use the eligible evidence, not a fetch timestamp or hidden future row,
+    # as the idempotency key. The immutable snapshot keeps the original times.
+    digest = version_key(
+        {
+            "today": today,
+            "status": status,
+            "portfolio": portfolio,
+            "paths": {
+                c: {d: {k: v for k, v in row.items() if k != "known_at"} for d, row in path.items()}
+                for c, path in radar["paths"].items()
+            },
+            "market": radar["all"],
+            "gaps": [radar["gaps"], brief["gaps"]],
+            "screen": brief.get("screen"),
+            "directory": brief["directory"],
+            "original": raw.get("original"),
+            "plan": raw.get("shadow_plan"),
+        }
+    )
+    if previous and digest == previous["digest"]:
+        return previous
+    save_once(root / "snapshots" / (key + ".json"), packet)
+    current = state["decisions"].get(today)
+    ingest(state, raw, radar, cut, timely)
+    proposal = decide(state, brief, radar, today, key) if timely else None
+    if proposal and not current:
+        state["decisions"][today] = proposal
+        state["signals"].extend(proposal["orders"])
+    category = "新判断" if proposal else status
+    if current and proposal:
+
+        def choices(v: Json) -> list[object]:
+            return [(s["code"], s["modes"], s["blocked"]) for s in v["orders"]]
+
+        category = "判断变化" if choices(current) != choices(proposal) else "资料订正"
+    state["events"].append({"day": today, "status": status, "kind": category, "evidence": key})
+    account = project(state)
+    tracking: Json = {"new": [], "ongoing": [], "due": []}
+    for t in account.get("independent", []):
+        phase = (
+            "due"
+            if t["control_end"]
+            else "new"
+            if t["signal"]["day"] == today and not current
+            else "ongoing"
+        )
+        tracking[phase].append(t["id"])
+    result: Json = {
+        "tracking": tracking,
+        "account_id": state["account"],
+        "mode": mode,
+        "uses_personal": bool(personal),
+        "policy": state["policy"],
+        "sequence": len(state["events"]),
+        "cutoff": cut.isoformat(),
+        "timezone": "Asia/Shanghai",
+        "latency_calendar_days": (cut.date() - date.fromisoformat(valuation)).days
+        if valuation
+        else None,
+        "data_version": raw.get("basis", "样本给定"),
+        "valuation": valuation,
+        "status": status,
+        "change": category,
+        "evidence_id": key,
+        "snapshot": str(root / "snapshots" / (key + ".json")),
+        "digest": digest,
+        "simulation_only": True,
+        "previous": previous.get("record"),
+        "brief": brief,
+        "projection": account,
+        "original": state["decisions"].get(today),
+        "revision": proposal if current else None,
+        "profile": "仅本地索引, 跨会话持久性未验证",
+        "personal_execution": None,
+    }
+    report(result, state)
+    result["record"] = str(root / "reports" / (version_key(result) + ".json"))
+    save_once(Path(result["record"]), result)
+    publish(root, state, result)
+    if not previous:
+        (root.parent / ("." + root.name + "-s03-index") / "pending").unlink(missing_ok=True)
+    return result
