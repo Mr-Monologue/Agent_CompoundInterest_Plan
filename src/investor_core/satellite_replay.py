@@ -7,12 +7,22 @@ from decimal import Decimal as D
 from statistics import median
 
 from investor_core.exit_replay import trailing_allowance, trend_broken
-from investor_core.personal_advice import sales_blocks, version_key
+from investor_core.personal_advice import version_key
 from investor_core.personal_brief import Json, money
 from investor_core.personal_discovery import LOCAL
 from investor_core.personal_execution import _difference
 from investor_core.personal_scenarios import _growth
-from investor_core.satellite_radar import RULES, candidates, clock, signals
+from investor_core.satellite_radar import (
+    RULES,
+    at_cut,
+    candidates,
+    clock,
+    gate,
+    lag,
+    portfolio_at,
+    price_only,
+    signals,
+)
 from investor_core.satellite_sources import REFERENCE
 
 CAPITAL = D(RULES["principal"])
@@ -20,122 +30,89 @@ STAKE = CAPITAL * D(RULES["allocation"])
 HORIZON = int(RULES["horizon"])
 
 
-def gate(f: Json, day: str, amount: D = STAKE) -> str | None:
-    t = f.get("terms")
-    required = (
-        "known_at",
-        "cutoff",
-        "apply_delay",
-        "confirm",
-        "settle",
-        "buy_fee",
-        "sell_fee",
-        "minimum",
-        "limit",
-        "buy",
-        "sell",
-        "eligible",
-        "pricing",
-        "dividends",
-    )
-    if not t or any(t.get(k) is None for k in required):
-        return "个人资格、限额、费用或交易周期未知, 仅条件研究"
-    if clock(t["known_at"]).date() > date.fromisoformat(day):
-        return "渠道资料在当时不可知"
-    if t.get("until", "9999-12-31") < day or t["eligible"] is not True:
-        return "渠道资格受阻或已过期"
-    if t["buy"] is not True or t["sell"] is not True:
-        return "申赎受限"
-    if not all(type(t[k]) is int and t[k] >= 0 for k in ("apply_delay", "confirm", "settle")):
-        return "交易周期未知"
-    if not all(D(0) <= D(str(t[k])) < 1 for k in ("buy_fee", "sell_fee")):
-        return "费用未知"
-    if not 0 <= D(str(t["minimum"])) <= amount <= D(str(t["limit"])):
-        return "低于最低额或超过渠道限额"
-    if f["venue"] == "ETF":
-        if (
-            t["pricing"] != "EXCHANGE_CLOSE"
-            or t.get("premium") is None
-            or D(str(t["premium"])) > D(".01")
-        ):
-            return "场内价格或溢价不满足假设"
-    elif f["venue"] == "OTC":
-        if t["pricing"] != "NAV":
-            return "场外计价未知"
-        blocked = sales_blocks(
-            {"status": {f["code"]: t.get("public_status")}}, {f["code"]: str(amount)}
-        )
-        if blocked:
-            return blocked[0]
-    else:
-        return "工具类型未知"
-    if t["dividends"] != "TOTAL_RETURN":
-        return "缺少分红复权证据"
-    if lag(t) + t["confirm"] > RULES["signal_life"]:
-        return "工具赶不上"
-    return None
-
-
-def lag(t: Json) -> int:
-    # Decisions use closing information. Requests start at 10:00 the next session.
-    return 1 + int(t["apply_delay"]) + int(time.fromisoformat(t["cutoff"]) <= time(10))
-
-
-def compare(days: list[str], old: Json, new: Json, t: Json, original: Json) -> Json:
-    """Same wealth: 80% original plus 20% unallocated. No implicit margin."""
+def compare(days: list[str], old: Json, new: Json, fund: Json, original: Json) -> Json:
+    """Value independent alternatives at one endpoint. Never borrow unsettled cash."""
     existing = CAPITAL - STAKE
+    start, end = days[0], days[-1]
+    outcomes: dict[str, D] = {}
+    reasons: dict[str, str] = {}
+    dates: Json = {"redeem_on": None, "cash_on": None, "gap_sessions": None}
 
-    def growth(path: Json, start: int) -> D:
-        return _growth([D(path[days[-1]]["price"]) / D(path[days[start]]["price"])])
+    def price(path: Json, index: int) -> D:
+        if days[index] not in path:
+            raise ValueError("缺少报价 " + days[index])
+        return D(path[days[index]]["price"])
 
-    if not all(d in old and d in new for d in days):
-        return {"status": "共同端点或交易路径缺失"}
-    first = lag(t)
-    sale = lag(original)
-    available = sale + original["confirm"] + original["settle"]
-    reinvest = available + first
-    if first + t["confirm"] >= len(days) or available >= len(days):
-        return {"status": "工具赶不上"}
-    if days[sale] > original.get("until", "9999-12-31") or days[first] > t.get(
-        "until", "9999-12-31"
-    ):
-        return {"status": "渠道条件已过期"}
-    cost = D(t["buy_fee"])
-    sale_net = (
-        STAKE
-        * D(old[days[sale]]["price"])
-        / D(old[days[0]]["price"])
-        * (1 - D(original["sell_fee"]))
-    )
-    original_factor = growth(old, 0)
-    retained = (existing - STAKE) * original_factor
-    outcomes = {
-        "hold": existing * original_factor + STAKE,
-        "new_only": existing * original_factor + STAKE * (1 - cost) * growth(new, first),
-        "exit_cash": STAKE + existing * sale_net / STAKE,
-    }
-    gap = None
-    if (
-        reinvest + t["confirm"] < len(days)
-        and reinvest + t["confirm"] <= RULES["signal_life"]
-        and days[reinvest] <= t.get("until", "9999-12-31")
-        and D(t["minimum"]) <= sale_net <= D(t["limit"])
-    ):
-        outcomes["replace_part"] = retained + STAKE + sale_net * (1 - cost) * growth(new, reinvest)
-    else:
-        gap = "工具赶不上或再投入超限"
+    def held(amount: D) -> D:
+        return amount * _growth([price(old, -1) / price(old, 0)])
+
+    def redeem(amount: D) -> tuple[D, int]:
+        block = gate(original, start, amount, redeem=True)
+        if block:
+            raise ValueError(block)
+        t = original["terms"]
+        sale = lag(t)
+        if sale >= len(days):
+            raise ValueError("尚未赎回计价")
+        if days[sale] > t.get("until", "9999-12-31"):
+            raise ValueError("原品赎回条件过期")
+        available = sale + t["confirm"] + t["settle"]
+        dates["redeem_on"] = days[sale]
+        if available >= len(days):
+            raise ValueError("赎回资金尚未到账")
+        dates["cash_on"] = days[available]
+        units = amount / price(old, 0)
+        if units < D(t.get("min_redeem_units", "0")):
+            raise ValueError("不足最低赎回份额")
+        if amount < existing and (existing - amount) / price(old, 0) < D(
+            t.get("min_remaining_units", "0")
+        ):
+            raise ValueError("低于最低剩余份额")
+        return units * price(old, sale) * (1 - D(t["sell_fee"])), available
+
+    def purchase(amount: D, available: int) -> D:
+        block = gate(fund, start, amount)
+        if block:
+            raise ValueError(block)
+        t = fund["terms"]
+        buy = available + lag(t)
+        if available:
+            dates["gap_sessions"] = buy - days.index(dates["redeem_on"])
+        if buy + t["confirm"] > RULES["signal_life"]:
+            raise ValueError("工具赶不上")
+        if buy + t["confirm"] >= len(days):
+            raise ValueError("尚未确认")
+        if days[buy] > t.get("until", "9999-12-31"):
+            raise ValueError("新工具受理条件过期")
+        return amount * (1 - D(t["buy_fee"])) * _growth([price(new, -1) / price(new, buy)])
+
+    def scenario(name: str) -> D:
+        if name == "hold":
+            return held(existing) + STAKE
+        if name == "new_only":
+            return held(existing) + purchase(STAKE, 0)
+        if name == "exit_cash":
+            return STAKE + redeem(existing)[0]
+        net, available = redeem(STAKE)
+        return held(existing - STAKE) + STAKE + purchase(net, available)
+
+    for name in ("hold", "new_only", "exit_cash", "replace_part"):
+        try:
+            outcomes[name] = scenario(name)
+        except ValueError as exc:
+            reasons[name] = str(exc)
+    values = {k: money(v) for k, v in outcomes.items()}
     return {
         "status": "条件模拟",
-        "start": days[0],
-        "end": days[-1],
+        "start": start,
+        "end": end,
         "principal": str(CAPITAL),
-        "redeem_on": days[sale],
-        "cash_on": days[available],
-        "gap_sessions": reinvest - sale,
-        "replacement_gap": gap,
-        "best": max(outcomes, key=lambda k: outcomes[k]),
-        "end_cny": {k: money(x) for k, x in outcomes.items()},
-        "vs_hold": {k: _difference(money(x), money(outcomes["hold"])) for k, x in outcomes.items()},
+        **dates,
+        "replacement_gap": reasons.get("replace_part"),
+        "best": max(outcomes, key=lambda k: outcomes[k]) if outcomes else None,
+        "reasons": reasons,
+        "end_cny": values,
+        "vs_hold": {k: _difference(v, values.get("hold")) for k, v in values.items()},
     }
 
 
@@ -265,8 +242,24 @@ def experiment(days: list[str], path: Json, f: Json, style: str) -> Json:
         order["wrong_20"] = (
             D(money(D(path[after[-1]]["price"]) * qty)) > net if len(after) == 21 else None
         )
-        order["missed_cny"] = money(max(D(0), max(D(path[d]["price"]) for d in after) * qty - net))
-        order["review_on"] = after[-1] if len(after) == 21 else None
+        high_value = max(D(path[d]["price"]) for d in after) * qty
+        rebound = money(high_value - D(path[after[0]]["price"]) * qty)
+        delta = money(net - D(path[after[-1]]["price"]) * qty)
+        complete = len(after) == 21
+        order.update(
+            review_version="S02-R1",
+            legacy_version="S02.1",
+            legacy_missed_cny=money(max(D(0), high_value - net)),
+            missed_cny=rebound if complete else None,
+            net_vs_hold_cny=delta if complete else None,
+            review_on=after[-1] if complete else None,
+            progress={
+                "sessions": len(after) - 1,
+                "through": after[-1],
+                "price_rebound_cny": rebound,
+                "net_vs_hold_cny": delta,
+            },
+        )
     expired = any("渠道过期" in entry["action"] for entry in history)
     final = D(history[last]["trade"])
     return {
@@ -312,7 +305,7 @@ def experiment(days: list[str], path: Json, f: Json, style: str) -> Json:
     }
 
 
-def evaluate(raw: Json, radar: Json, portfolio: Json) -> Json:
+def evaluate(raw: Json, radar: Json, portfolio: Json, cut: datetime) -> Json:
     """Rebuild admission at each signal, not with survivors from the final date."""
     days = radar["sessions"]
     paths = radar["paths"]
@@ -322,11 +315,9 @@ def evaluate(raw: Json, radar: Json, portfolio: Json) -> Json:
     for i in range(20, len(days)):
         d = days[i]
         window = days[i - 20 : i + 1]
-        decision = datetime.combine(date.fromisoformat(d), time.max, LOCAL)
-        if not raw.get("directory") or clock(raw["directory"]["known_at"]) > decision:
-            continue
+        decision = min(cut, datetime.combine(date.fromisoformat(d), time.max, LOCAL))
         day_radar = {"paths": paths, "sessions": window}
-        context = portfolio if portfolio.get("asof", "")[:10] <= d else {}
+        context = portfolio_at(portfolio, decision)
         pool = candidates(raw, day_radar, decision, context)
         for proxy, funds in pool["admitted"].items():
             if not all(x in paths.get(proxy, {}) for x in window):
@@ -342,7 +333,7 @@ def evaluate(raw: Json, radar: Json, portfolio: Json) -> Json:
                 continue
             for fund in funds:
                 code = fund["code"]
-                block = gate(fund, d)
+                block = pool["tools"][code]["blocked"]
                 evidence = {
                     "code": code,
                     "day": d,
@@ -362,6 +353,29 @@ def evaluate(raw: Json, radar: Json, portfolio: Json) -> Json:
                     "runs": [],
                 }
                 trials.append(trial)
+                original = raw.get("original")
+                if (
+                    original
+                    and at_cut(original, decision)
+                    and (not portfolio or original["code"] in context.get("held", []))
+                    and raw["mode"] != "PUBLIC"
+                ):
+                    old_code = original["code"]
+                    old_terms = original.get("terms")
+                    if old_terms and not at_cut(old_terms, decision):
+                        old_terms = None
+                    old = {**original, "terms": old_terms, "price_only": price_only(raw, old_code)}
+                    t = fund.get("terms")
+                    delay = (
+                        lag(t) if t and t.get("apply_delay") is not None and t.get("cutoff") else 1
+                    )
+                    trial["tools"] = compare(
+                        days[i : i + delay + HORIZON + 1],
+                        paths.get(old_code, {}),
+                        paths[code],
+                        fund,
+                        old,
+                    )
                 if block:
                     if len(days) > i + HORIZON and days[i + HORIZON] in paths[code]:
                         change = (
@@ -383,24 +397,6 @@ def evaluate(raw: Json, radar: Json, portfolio: Json) -> Json:
                     continue
                 for style in RULES["exit"]:
                     trial["runs"].append(experiment(remaining, paths[code], fund, style))
-                original = raw.get("original")
-                if (
-                    original
-                    and original["code"] in paths
-                    and (not portfolio.get("asof") or original["code"] in context.get("held", []))
-                ):
-                    refusal = gate(original, d, CAPITAL - STAKE)
-                    trial["tools"] = (
-                        {"status": refusal}
-                        if refusal
-                        else compare(
-                            remaining[: lag(fund["terms"]) + HORIZON + 1],
-                            paths[original["code"]],
-                            paths[code],
-                            fund["terms"],
-                            original["terms"],
-                        )
-                    )
     return {
         "trials": trials,
         "stats": summary(trials),
@@ -411,9 +407,21 @@ def evaluate(raw: Json, radar: Json, portfolio: Json) -> Json:
 def summary(trials: list[Json]) -> Json:
     stats: Json = {}
     for mode in ("breakout", "recovery"):
-        matches = [t for t in trials if mode in t["signal"]["modes"]]
+        # Revisions of one signal count once per mode. Different days remain independent.
+        matches = list(
+            {
+                (t["signal"]["day"], t["signal"]["code"], t["signal"]["fund"]["proxy"]): t
+                for t in trials
+                if mode in t["signal"]["modes"]
+            }.values()
+        )
         for style in RULES["exit"]:
-            runs = [r for t in matches for r in t["runs"] if r["style"] == style]
+            runs = [
+                {**r, "gap": bool(t.get("gap_on"))}
+                for t in matches
+                for r in t["runs"]
+                if r["style"] == style
+            ]
             closed = [r for r in runs if r["horizon_complete"]]
             returns = [D(r["return_pct"]) for r in closed]
             times = [r["days_to_double"] for r in closed if r["days_to_double"] is not None]
@@ -422,7 +430,13 @@ def summary(trials: list[Json]) -> Json:
                 "n": len(closed),
                 "unavailable": sum(bool(t["blocked"]) for t in matches)
                 + sum(r["exit_blocked"] for r in runs),
-                "pending": sum(not r["horizon_complete"] and not r["exit_blocked"] for r in runs),
+                "pending": sum(
+                    not r["horizon_complete"] and not r["exit_blocked"] and not r["gap"]
+                    for r in runs
+                ),
+                "missing": sum(
+                    not r["horizon_complete"] and not r["exit_blocked"] and r["gap"] for r in runs
+                ),
                 "double_pct": money(D(100) * doubles / len(closed)) if closed else None,
                 "touched_double": len(times),
                 "median_days_to_touch": median(times) if times else None,

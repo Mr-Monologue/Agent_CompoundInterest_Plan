@@ -482,6 +482,21 @@ investor-assistant --json research-brief --question '今天市场有什么变化
 
 - 不需指定产品。默认不读取个人包。可显式加 `--personal <daily.json>` 在本地核对 snapshot、discovery.watch、research_pairs 及可用的 diagnosis。只向数据源查询公开面板和目录筛出的工具。未取得快照时个人适配和池外关系未知。快照周变化仅按可覆盖端点估算。
 - 加 `--json` 查看 sources、directory.counts、screen、market.all、observations 及 review.trials/stats。公开结果的 snapshot 文件可原样作为 `--quotes` 断网复读。上次命令完整 JSON 可作 `--previous`。历史和合成包支持 `--end YYYY-MM-DD` 截断。禁止用今天的公开目录回填过去。默认在 `.recovery/s02` 保存本地证据，可用 `--research-state-dir` 指向隔离目录。不要提交输入、输出或缓存。
-- 公开面板是 12 个人民币 ETF 的收盘价，交易日以参照报价为准，未复权。相对强弱两端和中间优先有信号的方向最多三条。先查完整目录，再按股票 ETF、方向名称、优先精确名称和代码选每方向最多四个核查。使用同标的、两季前十、代理重合、报价和存续证据，首个合格同标的工具代表该组。存续由当期目录及同步行情佐证，申赎资格另核。缺数及单源保留 WARNING。成交额比较相邻两个五日总额，不推断资金流。
+- 公开面板是 12 个人民币 ETF 的收盘价，交易日以参照报价为准，未复权。相对强弱两端和中间优先有信号的方向最多三条。先查完整目录，再按股票 ETF、方向名称、优先精确名称和代码选每方向最多四个核查。使用同标的、两季前十、代理重合、报价和存续证据，逐工具核查后优先选择同系列中可模拟的份额。同指数本身不能证明同系列。存续由当期目录及同步行情佐证，申赎资格另核。缺数及单源保留 WARNING。成交额比较相邻两个五日总额，不推断资金流。
 - 公开采集每次最多 80 个请求，单次超时 15 秒。行情缓存 15 分钟，目录和披露按日缓存，增量重查重叠区间。来源冲突停用受影响区间。首次可知以实际获取时间为界。HISTORICAL 包需要当时的目录、映射、披露、含时区的 known_at 和逐日可比路径。场外 UNIT_NAV 逐日显式给出 distribution，按除息再投。样本按总回报路径计价，费用用小数费率。场内另验交易价格、资格及溢价。缺少交易条件只作研究。
-- 对照样本把 protect 改为 loss、late、blocked、flat、recover、double、slow、original 或 cash。按次交易日 10 点申请，跨截止顺延，确认前不卖，赎回待到账不复用。逐笔独立观察一万元账户的两千元卫星仓，组合另以八千元原品及两千元现金为起点。组合比较共同端点市值，未卖部分不扣假想卖费。退出后 20 个交易日比较实际模拟净回款和保留份额市值，错过金额按窗口最高市值计算。60 日翻倍率按计价后第 60 个交易日单笔净值评价，另记首次触及天数。不同信号可能重叠，不累加为组合收益。
+- 对照样本把 protect 改为 loss、late、blocked、flat、recover、double、slow、original 或 cash。按次交易日 10 点申请，跨截止顺延，确认前不卖，赎回待到账不复用。逐笔独立观察一万元账户的两千元卫星仓，组合另以八千元原品及两千元现金为起点。组合比较共同端点市值，未卖部分不扣假想卖费。退出后 20 个交易日比较实际模拟净回款和保留份额市值，纯价格反弹按窗口最高价相对退出计价的增量乘退出份额计算。60 日翻倍率按计价后第 60 个交易日单笔净值评价，另记首次触及天数。不同信号可能重叠，不累加为组合收益。
+
+#### S02-R1 离线复验
+
+```bash
+investor-assistant --json research-brief --question '今天市场有什么变化，有没有我没持有的机会？' --quotes tests/fixtures/s02_public_20261222.json --end 2026-12-22
+python -m pytest tests/test_satellite_r1.py -k 'follow_public or intraday or public_excerpt'
+```
+
+公开节选自 2026-12-22 上海时间 15:35 的存档，保留 12 个代理和 159253 的最后 21 点及相关公开来源、目录计数、映射与披露。可重算价格变化，不能用它重新审计全目录。observations[].price_control 是事后按 5 日窗口起点假设等值持有的毛变动，没有资格、费用、分红或当时入围的证明。
+
+跨日查询请连续传入 `--previous 上一次完整输出.json`，也可指定输出中 record 指向的文件。review.counts 区分新增、跟踪和归档。按 review.trials[].id 找同一信号，first_snapshot 指向首次原件，first_cutoff、signal 与 blocked 保留首次可知时间、证据和阻断原因。后续价格仅更新 price_control。单独读取新快照不能还原未提供的历史记录。
+
+screen.tools 逐工具记录入围、可行限制与系列选择。组合各路线的有效金额见 tools.end_cny，缺项见 reasons，best 仅在可算方案中比较。原品可选的 min_redeem_units 与 min_remaining_units 以份额计。可用资金以实际模拟到账时点为准。
+
+退出订单按 S02-R1 分列 missed_cny（纯价格反弹）、fee（退出费）、net_vs_hold_cny（净回款减继续持有期末市值）。不足 20 个交易日时完整指标为空，阶段值在 progress。legacy_missed_cny 保留 S02.1 最高市值减净回款的旧口径。翻倍分母按入场模式及退出路径分别统计，缺数、未到期和受阻分列，不累计重叠信号收益。

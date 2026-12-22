@@ -8,12 +8,20 @@ from pathlib import Path
 from typing import Protocol
 
 from investor_core.personal_advice import save_once, version_key
-from investor_core.personal_brief import Json, load
+from investor_core.personal_brief import Json, load, money
 from investor_core.personal_discovery import LOCAL
 from investor_core.personal_opportunity import classify
 from investor_core.personal_weekly import impact
-from investor_core.satellite_radar import RULES, candidates, clock, sense
-from investor_core.satellite_replay import evaluate, gate
+from investor_core.satellite_radar import (
+    RULES,
+    at_cut,
+    candidates,
+    clock,
+    portfolio_at,
+    sense,
+    visible,
+)
+from investor_core.satellite_replay import STAKE, evaluate, summary
 from investor_core.satellite_sources import REFERENCE, Feed
 
 QUESTION = "今天市场有什么变化,有没有我没持有的机会"
@@ -36,9 +44,11 @@ def context(packet: Path | None, end: date) -> Json:
     if isinstance(prior, str):
         prior = load(packet.parent / prior)
     baskets = {}
+    baskets_at = None
     if config.get("diagnosis"):
         diagnosis = load(packet.parent / config["diagnosis"])
-        if diagnosis["compiled_on"] <= str(end):
+        baskets_at = diagnosis.get("known_at") or diagnosis["compiled_on"]
+        if diagnosis["compiled_on"][:10] <= str(end):
             for holding in holdings:
                 code = holding["code"]
                 report = diagnosis["funds"].get(code, {})
@@ -52,8 +62,10 @@ def context(packet: Path | None, end: date) -> Json:
             | {pair["candidate"] for pair in config.get("research_pairs", [])}
         ),
         "baskets": baskets,
+        "baskets_at": baskets_at,
         "holdings": holdings,
         "asof": snapshot["asof"],
+        "known_at": snapshot.get("known_at"),
     }
 
 
@@ -61,6 +73,8 @@ def observation(raw: Json, cut: datetime, portfolio: Json) -> Json:
     if raw["mode"] not in {"PUBLIC", "SYNTHETIC", "HISTORICAL"} or raw["reference"] != REFERENCE:
         raise ValueError("未知样本类型或参照")
     radar = sense(raw, cut)
+    original_context = portfolio
+    portfolio = portfolio_at(portfolio, cut)
     result: Json = {
         "mode": raw["mode"],
         "cutoff": cut.isoformat(),
@@ -73,7 +87,9 @@ def observation(raw: Json, cut: datetime, portfolio: Json) -> Json:
         "gaps": raw.get("gaps", {}),
         "usage": raw.get("usage", {}),
         "directory": raw["directory"]
-        if raw.get("directory") and clock(raw["directory"]["known_at"]) <= cut
+        if raw.get("directory")
+        and raw["directory"].get("known_at")
+        and at_cut(raw["directory"], cut)
         else {},
         "observations": [],
     }
@@ -81,7 +97,7 @@ def observation(raw: Json, cut: datetime, portfolio: Json) -> Json:
         return result
     found = candidates(raw, radar, cut, portfolio)
     result["screen"] = found
-    result["review"] = evaluate(raw, radar, portfolio)
+    result["review"] = evaluate(raw, radar, original_context, cut)
     result["market"]["basis"] = raw.get("basis", "样本给定")
     result["market"]["calendar_basis"] = raw.get("calendar_basis", "样本交易日")
     result["market"]["currency"] = "CNY"
@@ -108,7 +124,9 @@ def observation(raw: Json, cut: datetime, portfolio: Json) -> Json:
         code = row["code"]
         offers = found["admitted"].get(code, [])
         f = offers[0] if offers else None
-        tool_block = gate(f, str(cut.date())) if f else "未核实映射、两季持仓及报价均齐备的工具"
+        tool_block = (
+            found["tools"][f["code"]]["blocked"] if f else "未核实映射、两季持仓及报价均齐备的工具"
+        )
         refusal = tool_block
         if row["strength"] != "走强" or not row["signals"]:
             refusal = "未满足突破或回调重新走强条件"
@@ -138,6 +156,14 @@ def observation(raw: Json, cut: datetime, portfolio: Json) -> Json:
             "held_proxy": code in held if portfolio else None,
             "universe_at": result["directory"].get("known_at"),
         }
+        if f and raw["mode"] == "PUBLIC":
+            record["price_control"] = {
+                "start": radar["window"][1],
+                "end": through,
+                "principal": money(STAKE),
+                "gross_cny": money(STAKE * move(f["code"])),
+                "basis": "事后假设期初等值持有, 仅价格, 未计分红及费用, 非当时入围或成交",
+            }
         result["observations"].append({**record, "id": version_key(record)})
     return result
 
@@ -147,7 +173,7 @@ def render(result: Json) -> str:
     kind = {"PUBLIC": "公开观察", "HISTORICAL": "历史回放", "SYNTHETIC": "合成验证"}[result["mode"]]
     lines = [f"{kind} · 截止 {result['cutoff']} · 仅影子研究"]
     if m.get("blocked"):
-        return "\n".join([*lines, m["blocked"] + ", 无法判定。"])
+        return "\n".join([*lines, m["blocked"] + ", 无法判定。", *review_lines(result)])
     count, total = m["coverage"]
     begin, short, end = m["window"]
     directory = result["directory"]
@@ -215,6 +241,12 @@ def render(result: Json) -> str:
                     else "持仓穿透增量未知。"
                 )
             )
+        if rec.get("price_control"):
+            control = rec["price_control"]
+            lines.append(
+                f"{control['basis']}。{control['start']} 至 {control['end']} "
+                f"{control['principal']} 元毛变动 {control['gross_cny']} 元。"
+            )
         if row["signals"]:
             lines.append(
                 "、".join(
@@ -238,7 +270,72 @@ def render(result: Json) -> str:
         lines.append(
             f"WARNING 来源或覆盖缺项 {len(result['gaps']) + len(m['gaps'])} 项, 详见 JSON。"
         )
-    trials = result["review"]["trials"]
+    lines.extend(review_lines(result))
+    return "\n".join(lines)
+
+
+def follow_public(result: Json, prior: Json | None, raw: Json, cut: datetime) -> None:
+    """Carry first evidence forward. Later prices can only inform a price comparison."""
+    review = result.setdefault("review", {"trials": []})
+    previous = (prior or {}).get("review", {}).get("trials", [])
+    paths, _ = visible(raw, cut)
+
+    def key(trial: Json) -> tuple[str, str, str]:
+        signal = trial["signal"]
+        return signal["day"], signal["code"], signal["fund"]["proxy"]
+
+    saved = {key(t): dict(t) for t in previous}
+    counts = {"new": 0, "tracking": 0, "archived": 0}
+    for t in review["trials"]:
+        saved.setdefault(key(t), t)
+    known = {key(t) for t in previous}
+    for k, t in saved.items():
+        day, code, _ = k
+        signal = t["signal"]
+        if k not in known:
+            t["first_snapshot"] = result["snapshot"]
+            t["first_cutoff"] = result["cutoff"]
+        path = paths.get(code, {})
+        sessions = [d for d in paths.get(REFERENCE, {}) if d > day]
+        status = "new" if k not in known and day == str(cut.date()) else "tracking"
+        if len(sessions) >= RULES["horizon"] or not path or result["market"].get("blocked"):
+            status = "archived"
+        if sessions and not result["market"].get("blocked"):
+            target = sessions[min(len(sessions), RULES["horizon"]) - 1]
+            if target in path and signal.get("tool_quotes"):
+                start = D(signal["tool_quotes"][-1]["price"])
+                change = D(path[target]["price"]) / start - 1
+                t["price_control"] = {
+                    "through": target,
+                    "gross_cny": money(STAKE * change),
+                    "basis": "仅价格对照, 假设信号收盘等值 2000 元, 未计费用分红, 非成交",
+                    "known_at": path[target]["known_at"],
+                }
+                t.pop("gap_on", None)
+            else:
+                t["gap_on"] = target
+        counts[status] += 1
+        t["tracking_status"] = status
+    trials = sorted(
+        saved.values(), key=lambda t: ("new", "tracking", "archived").index(t["tracking_status"])
+    )
+    review.update(
+        trials=trials,
+        counts=counts,
+        stats=summary(trials),
+        status="仅跟踪价格, 不追认申请" if trials else "无可验证历史信号",
+    )
+
+
+def review_lines(result: Json) -> list[str]:
+    lines: list[str] = []
+    counts = result.get("review", {}).get("counts")
+    if counts:
+        lines.append(
+            f"今日新增 {counts['new']} 个, 既有跟踪 {counts['tracking']} 个, "
+            f"已归档 {counts['archived']} 个。"
+        )
+    trials = result.get("review", {}).get("trials", [])
     if trials:
         lines.append(
             f"独立信号 {len(trials)} 个, 不可执行 {sum(bool(t['blocked']) for t in trials)} 个。"
@@ -250,18 +347,37 @@ def render(result: Json) -> str:
                 f"{s['day']} {s['code']} {modes}。不参与保留 {t['cash_control']} 元。"
                 + (t["blocked"] or "")
             )
+            if t.get("tracking_status"):
+                labels = {"new": "今日新增", "tracking": "既有跟踪", "archived": "已归档"}
+                lines.append(
+                    f"{labels[t['tracking_status']]}。首查 {t.get('first_cutoff', '未知')}。"
+                )
+            if t.get("price_control"):
+                control = t["price_control"]
+                lines.append(
+                    f"{control['basis']}。截至 {control['through']} "
+                    f"毛变动 {control['gross_cny']} 元。"
+                )
+            if t.get("gap_on"):
+                lines.append(f"{t['gap_on']} 缺数或冲突, 未更新依赖项。")
             if "foregone_gross_cny" in t:
                 lines.append(
                     f"放弃后 60 日毛变动折合 {t['foregone_gross_cny']} 元, 不计为实际损益。"
                 )
             comparison = t.get("tools", {})
-            if comparison.get("end_cny"):
+            if comparison:
                 values = comparison["end_cny"]
-                lines.append(
-                    f"组合期末持有 {values['hold']} 元, 只调新增 {values['new_only']} 元, "
-                    f"部分替换 {values.get('replace_part', '不可行')}, "
-                    f"留现 {values['exit_cash']} 元。"
-                )
+                labels = {
+                    "hold": "持有",
+                    "new_only": "只调新增",
+                    "replace_part": "部分替换",
+                    "exit_cash": "留现",
+                }
+                for route, label in labels.items():
+                    value = (
+                        values[route] + " 元" if route in values else comparison["reasons"][route]
+                    )
+                    lines.append(f"组合期末{label} {value}。")
             for r in t["runs"]:
                 style = "移动止盈" if r["style"] == "dynamic" else "分批兑现"
                 lines.append(
@@ -270,12 +386,15 @@ def render(result: Json) -> str:
                     + ("窗口未满。" if not r["horizon_complete"] else "")
                 )
                 for order in r["exits"]:
+                    phase = order["review_on"] or "未满 20 日, 阶段值"
+                    progress = order["progress"]
                     lines.append(
                         f"{order['signal']} {order['reason']}, {order['pricing']} 计价, "
-                        f"复核 {order['review_on'] or '未到期'}, 错过 {order['missed_cny']} 元。"
+                        f"复核 {phase}, 纯价格反弹 {progress['price_rebound_cny']} 元, "
+                        f"退出费 {order['fee']} 元, 相对持有净差 {progress['net_vs_hold_cny']} 元。"
                         + ("期末继续持有更优。" if order["wrong_20"] else "")
                     )
-    return "\n".join(lines)
+    return lines
 
 
 def brief(
@@ -313,34 +432,33 @@ def brief(
     if prior and (clock(prior["cutoff"]) > cut or prior["mode"] != raw["mode"]):
         raise ValueError("历史检查类型或时间不符")
     result = observation(raw, cut, portfolio)
-    evidence_id = version_key({k: v for k, v in raw.items() if k not in {"usage", "captured_at"}})
+    evidence_id = version_key(raw)
     result["evidence_id"] = evidence_id
     result["snapshot"] = str(root / "snapshots" / (evidence_id + ".json"))
     save_once(Path(result["snapshot"]), raw)
-    for signal in [
-        *result["observations"],
-        *(t["signal"] for t in result.get("review", {}).get("trials", [])),
-    ]:
-        key = version_key({"mode": raw["mode"], "signal": signal})
+    if raw["mode"] == "PUBLIC":
+        follow_public(result, prior, raw, cut)
+    signals = [(item, evidence_id) for item in result["observations"]]
+    for t in result.get("review", {}).get("trials", []):
+        first = Path(t["first_snapshot"]).stem if "first_snapshot" in t else evidence_id
+        signals.append((t["signal"], first))
+    for signal, first in signals:
+        identity = signal
+        if raw["mode"] == "PUBLIC":
+            identity = {k: signal.get(k) for k in ("day", "direction", "code", "rules")}
+            identity["proxy"] = signal.get("fund", {}).get("proxy")
+        key = version_key({"mode": raw["mode"], "signal": identity})
         save_once(
             root / "signals" / (key + ".json"),
-            {"mode": raw["mode"], "signal": signal, "first_snapshot": evidence_id},
+            {"mode": raw["mode"], "signal": signal, "first_snapshot": first},
         )
     if prior:
         result["change"] = classify(
-            {"id": evidence_id, "through": result["market"].get("window")},
-            {"id": prior["evidence_id"], "through": prior["market"].get("window")},
+            {"id": version_key(result["observations"]), "through": result["market"].get("window")},
+            {"id": version_key(prior["observations"]), "through": prior["market"].get("window")},
         )
     result["display_text"] = render(result)
-    record_id = version_key(
-        {
-            "evidence": evidence_id,
-            "day": str(cut.date()),
-            "rules": RULES,
-            "portfolio": portfolio,
-            "prior": prior["evidence_id"] if prior else None,
-        }
-    )
+    record_id = version_key({"result": result, "portfolio": portfolio})
     result["record"] = str(root / "records" / (record_id + ".json"))
     save_once(Path(result["record"]), result)
     return result

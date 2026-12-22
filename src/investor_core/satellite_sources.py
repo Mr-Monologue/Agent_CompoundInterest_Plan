@@ -297,7 +297,7 @@ class Feed:
                             "name": shares[code],
                             "proxy": proxy,
                             "target": target,
-                            "family": target,
+                            "family": code,  # An index alone does not identify a product family.
                             "basket": current,
                             "previous": prior,
                             "known_at": max(
