@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, time
 from decimal import Decimal as D
 from itertools import pairwise
 from statistics import pstdev
 
+from investor_core.personal_advice import sales_blocks
 from investor_core.personal_brief import Json, money
 from investor_core.personal_discovery import LOCAL, _finding
 from investor_core.personal_scan import adjusted
@@ -207,12 +208,105 @@ def overlap(left: dict[str, D], right: dict[str, D]) -> D:
     return sum((min(v, right.get(k, D(0))) for k, v in left.items()), D(0))
 
 
+def at_cut(item: Json, cut: datetime) -> bool:
+    for field in ("asof", "known_at"):
+        stamp = item.get(field)
+        if not stamp:
+            continue
+        if len(stamp) == 10:
+            if date.fromisoformat(stamp) > cut.date():
+                return False
+        elif clock(stamp) > cut:
+            return False
+    return True
+
+
+def portfolio_at(portfolio: Json, cut: datetime) -> Json:
+    if not at_cut(portfolio, cut) or any(not at_cut(h, cut) for h in portfolio.get("holdings", [])):
+        return {}
+    if portfolio.get("baskets_at") and not at_cut({"known_at": portfolio["baskets_at"]}, cut):
+        return {**portfolio, "baskets": {}}
+    return portfolio
+
+
+def price_only(raw: Json, code: str) -> bool:
+    return "ETF_PRICE_ONLY" in (raw.get("basis"), raw["paths"].get(code, {}).get("basis"))
+
+
+def gate(f: Json, day: str, amount: D | None = None, *, redeem: bool = False) -> str | None:
+    if amount is None:
+        amount = D(RULES["principal"]) * D(RULES["allocation"])
+    if f.get("price_only"):
+        return "仅价格行情, 分红及总回报无法核实"
+    if f.get("public_only"):
+        return "公开源未核实个人资格, 仅条件研究"
+    t = f.get("terms")
+    required: tuple[str, ...] = (
+        "known_at",
+        "cutoff",
+        "apply_delay",
+        "confirm",
+        "settle",
+        "sell_fee",
+        "sell",
+        "eligible",
+        "pricing",
+        "dividends",
+    )
+    if not redeem:
+        required += ("buy_fee", "minimum", "limit", "buy")
+    if not t or any(t.get(k) is None for k in required):
+        return "个人资格、限额、费用或交易周期未知, 仅条件研究"
+    if clock(t["known_at"]).date() > date.fromisoformat(day):
+        return "渠道资料在当时不可知"
+    if t.get("until", "9999-12-31") < day or t["eligible"] is not True:
+        return "渠道资格受阻或已过期"
+    if (not redeem and t["buy"] is not True) or t["sell"] is not True:
+        return "申赎受限"
+    if not all(type(t[k]) is int and t[k] >= 0 for k in ("apply_delay", "confirm", "settle")):
+        return "交易周期未知"
+    if not all(
+        D(0) <= D(str(t[k])) < 1 for k in (("sell_fee",) if redeem else ("buy_fee", "sell_fee"))
+    ):
+        return "费用未知"
+    if not redeem and not 0 <= D(str(t["minimum"])) <= amount <= D(str(t["limit"])):
+        return "低于最低额或超过渠道限额"
+    if f["venue"] == "ETF":
+        if (
+            t["pricing"] != "EXCHANGE_CLOSE"
+            or t.get("premium") is None
+            or D(str(t["premium"])) > D(".01")
+        ):
+            return "场内价格或溢价不满足假设"
+    elif f["venue"] == "OTC":
+        if t["pricing"] != "NAV":
+            return "场外计价未知"
+        blocked = sales_blocks(
+            {"status": {f["code"]: t.get("public_status")}}, {f["code"]: str(amount)}
+        )
+        if not redeem and blocked:
+            return blocked[0]
+    else:
+        return "工具类型未知"
+    if t["dividends"] != "TOTAL_RETURN":
+        return "缺少分红复权证据"
+    if not redeem and lag(t) + t["confirm"] > RULES["signal_life"]:
+        return "工具赶不上"
+    return None
+
+
+def lag(t: Json) -> int:
+    # Decisions use closing information. Requests start at 10:00 the next session.
+    return 1 + int(t["apply_delay"]) + int(time.fromisoformat(t["cutoff"]) <= time(10))
+
+
 def candidates(raw: Json, radar: Json, cut: datetime, context: Json) -> Json:
     directory = raw.get("directory", {})
     excluded: Json = {}
     groups: Json = {}
-    result: Json = {"admitted": groups, "excluded": excluded}
-    if not directory or clock(directory["known_at"]) > cut:
+    tools: Json = {}
+    result: Json = {"admitted": groups, "excluded": excluded, "tools": tools}
+    if not directory or not directory.get("known_at") or not at_cut(directory, cut):
         result["blocked"] = "无时点匹配目录"
         return result
     seen: set[str] = set()
@@ -220,7 +314,11 @@ def candidates(raw: Json, radar: Json, cut: datetime, context: Json) -> Json:
     for f in sorted(raw["funds"], key=lambda x: (x["code"] in watch, x["code"])):
         c = f["code"]
         try:
-            if clock(f["known_at"]) > cut or date.fromisoformat(f["period"]) > cut.date():
+            if (
+                not f.get("known_at")
+                or not at_cut(f, cut)
+                or date.fromisoformat(f["period"]) > cut.date()
+            ):
                 raise ValueError("映射或披露尚不可知")
             if c in seen or f.get("active") is not True or not f["source"]:
                 raise ValueError("份额、存续或来源不明")
@@ -228,7 +326,8 @@ def candidates(raw: Json, radar: Json, cut: datetime, context: Json) -> Json:
             proxy = f["proxy"]
             info = raw["directions"][proxy]
             if (
-                not f["target"]
+                not at_cut(info, cut)
+                or not f["target"]
                 or f["target"] != info["target"]
                 or f["period"] != directory["period"]
             ):
@@ -248,28 +347,52 @@ def candidates(raw: Json, radar: Json, cut: datetime, context: Json) -> Json:
                 raise ValueError("工具缺少同步报价")
             if f.get("venue") == "ETF" and raw["paths"][c].get("basis") == "UNIT_NAV":
                 raise ValueError("场内工具缺少交易价格")
-            if f.get("terms") and (
-                not f["terms"].get("known_at") or clock(f["terms"]["known_at"]) > cut
-            ):
+            if f.get("terms") and (not f["terms"].get("known_at") or not at_cut(f["terms"], cut)):
                 f = {**f, "terms": None}
             peers = context.get("baskets", {})
             shared_held = {k: money(overlap(weights, _weights(v))) for k, v in peers.items()}
             outside = c not in context.get("held", []) and c not in context.get("watch", [])
             if c in context.get("held", []) or proxy in context.get("held", []):
                 raise ValueError("存量仅预警")
-            if any(x["family"] == f["family"] for x in groups.get(proxy, [])):
-                raise ValueError("同系列保留首个合格份额")
-            groups.setdefault(proxy, []).append(
-                {
-                    **f,
-                    "outside": outside if context else None,
-                    "concentration": money(sum(weights.values(), D(0))),
-                    "retained_names": stable,
-                    "proxy_overlap": money(shared),
-                    "held_overlap": shared_held,
-                    "personal_eligible": None,
-                }
-            )
+            family = f.get("family")
+            if not family or family == f["target"]:
+                family = c
+            offer: Json = {
+                **f,
+                "family": family,
+                "price_only": price_only(raw, c),
+                "public_only": raw["mode"] == "PUBLIC",
+                "outside": outside if context else None,
+                "concentration": money(sum(weights.values(), D(0))),
+                "retained_names": stable,
+                "proxy_overlap": money(shared),
+                "held_overlap": shared_held,
+                "personal_eligible": None,
+            }
+            block = gate(offer, str(cut.date()))
+            if not block and offer["terms"].get("until", "9999-12-31") <= str(cut.date()):
+                block = "受理时渠道条件已过期"
+            tools[c] = {
+                "family": family,
+                "proxy": proxy,
+                "admitted": True,
+                "blocked": block,
+                "selected": False,
+            }
+            groups.setdefault(proxy, []).append(offer)
         except (ValueError, KeyError, ArithmeticError) as e:
             excluded[c] = str(e)
+            tools.setdefault(c, {"admitted": False, "blocked": str(e), "selected": False})
+    for proxy, offers in groups.items():
+        families = set()
+        selected = []
+        for offer in sorted(offers, key=lambda x: bool(tools[x["code"]]["blocked"])):
+            code = offer["code"]
+            if offer["family"] in families:
+                excluded[code] = "同系列已选优先可行份额"
+                continue
+            families.add(offer["family"])
+            tools[code]["selected"] = True
+            selected.append(offer)
+        groups[proxy] = selected
     return result
