@@ -2199,3 +2199,22 @@ S02-R1 原五项独立复验通过。本次仅处理新增三项，保留 S02.1 
 1. **逐笔赎回**　protect 分别设最低赎回或最低剩余 10 份，7 月 8 日分批 9.99 份均被拒，仍持 19.98 份，现金 8000 元、应收 0 元，仅已付买费 2 元。7 月 9 日另行触发移动止盈后，10 日独立核查通过才全赎。受阻分批路径不计有效翻倍。double 最低赎回 50 份，两条路径均无退出、无退出费或到账，翻倍分母均为 0，比例未知。全赎仍须满足最低赎回，只有部分赎回需检查保留份额。拒单见 blocked_orders 及逐日 ledger。
 2. **同系列时效**　两份额度均为 10000，7 月 1 日按已有迟延规则及周末推断 900003 最早 7 月 3 日计价，晚于 7 月 2 日有效期，选择 900004，7 月 2 日计价。仅前 21 点及完整回放得出相同信号；有效至 7 月 3 日则保留首份。选择不读取未来行情。无独立节假日日历，最早日期为下界，实际受理仍按回放交易日复核。
 3. **固定期限**　按 R1 public(0、1、2、60、61) 链式传 --previous，信号 fc89b19cba52cedfc9ba292e 不变。末次裁去最早 22 行且第 61 日价格 160，evaluation_end 保持 2025-09-23，价格对照仍为 +700 元。仅订正同端点价格 135 至 140 才更新为 +800 元，旧记录可回读。evaluation_status 区分跟踪、缺数和到期，端点缺数只补该日。复验命令为 `python -m pytest tests/test_satellite.py tests/test_satellite_r1.py tests/test_satellite_r2.py`。
+
+##### S02-R2 最终工程交付及复验证据
+
+1. **结论**　S02 工程待独立复验，未结项。无需投资操作。
+2. **原定范围**　仅本节三项。原 R1、十组情景与冻结参数保留，文档仅在本清单末尾追加。
+3. **逐项结果**　以下为工程自验。
+
+|验收项|结果|实际验证环境和数据|证据位置|剩余问题|
+|---|---|---|---|---|
+|逐笔退出|通过|云端 protect、double 及门槛相等边界|test_satellite_r2.py 中 partial、minimum、settlement 用例|仅模拟渠道|
+|同系列时效|通过|双份额、截止顺延和受理延迟，截断与完整路径|test_expiry_checked_before_sibling_selection|最早日期与实际交易日区分见上|
+|端点锁定和订正|通过|模拟 PUBLIC 裁窗、缺数、补齐及历史回读|test_maturity_survives_rolling_and_endpoint_correction 及缺数用例|真实长期跟踪未验证|
+|工程门禁|通过|云端 Python 3.11 及 GitHub 双平台|[PR #246](https://github.com/Mr-Monologue/Agent_CompoundInterest_Plan/pull/246)、[CI](https://github.com/Mr-Monologue/Agent_CompoundInterest_Plan/actions/runs/51024737092)|跳过未计通过|
+
+4. **可复验入口**　见上方测试命令，均通过 research-brief 入口。云端辅助证据在 /workspace/scratch/s02r2 下的 red.log、target.log、cli.log 和 final.log。生产入口未升级。
+5. **交付状态**　方案批准、代码实现、测试与工程自审、源码合并已完成。候选 e20e145 云端一次全库 981 通过、14 跳过，Ubuntu 982 通过、13 跳过，Windows 986 通过、9 跳过。三处均 0 失败、2 警告，Ruff、mypy 通过，Windows PowerShell 解析通过。develop 0974668 与候选树一致，feature 合并后仅追加本段。版本发布、本机部署、生产验收均不适用。
+6. **未完成事项**　独立复验待执行。9 项私人证据缺失，其余跳过为平台差异。个人效果及真实渠道未验证。
+7. **数据与行为**　仅隔离研究、测试及公开节选复读。未操作实盘、交易、部署或晋级，未访问的生产状态 UNKNOWN。#241 仍为开放的 release → main PR。
+8. **下一步及授权**　停止等待 S02 独立工程复验，不启动 S03。
