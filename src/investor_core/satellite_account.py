@@ -34,6 +34,16 @@ def same_terms(first: Json, second: Json) -> bool:
     }
 
 
+def comparable(state: Json, code: str, day: str) -> bool:
+    point = state["marks"].get(code, {}).get(day)
+    return bool(
+        point
+        and point.get("basis", "TOTAL_RETURN") == "TOTAL_RETURN"
+        and day not in state["invalid"].get(code, [])
+        and not any(gap <= day for gap in state.get("calendar_gaps", []))
+    )
+
+
 def independent(state: Json, signal: Json) -> Json:
     """Recompute only from the original instruction, never today's admission list."""
     code = signal["code"]
@@ -41,6 +51,11 @@ def independent(state: Json, signal: Json) -> Json:
     days = [d for d in state["days"] if d >= signal["day"]]
     marks = state["marks"].get(code, {})
     path = state["fills"].get(code, {})
+    # A missing reference can shift any session-based event, even a receipt
+    # after a fully priced sale. Advance only through the verified prefix.
+    gap = next((d for d in state.get("calendar_gaps", []) if d > signal["day"]), None)
+    if gap:
+        days = [d for d in days if d < gap]
     end = days[HORIZON] if len(days) > HORIZON else None
     target = end or days[-1]
     control = None
@@ -73,8 +88,17 @@ def independent(state: Json, signal: Json) -> Json:
     decisions = set(state["decision_days"].get(code, []))
     for style in RULES["exit"]:
         run = experiment(
-            days, path, fund, style, decisions=decisions, channels=state["channels"].get(code, {})
+            days,
+            path,
+            fund,
+            style,
+            decisions=decisions,
+            marks=marks,
+            views=state.get("views", {}).get(code, {}),
+            channels=state["channels"].get(code, {}),
         )
+        if gap and not run["horizon_complete"]:
+            run.setdefault("gap_on", gap)
         if run.get("gap_on"):
             trial["gap_on"] = run["gap_on"]
         # An execution price is immutable. Mark-to-market and the post-sale
@@ -82,9 +106,7 @@ def independent(state: Json, signal: Json) -> Json:
         for order in run["exits"]:
             start = days.index(order["pricing"])
             window = days[start : start + 21]
-            if len(window) == 21 and all(
-                d in marks and d not in state["invalid"].get(code, []) for d in window
-            ):
+            if len(window) == 21 and all(comparable(state, code, d) for d in window):
                 qty = D(order["units"])
                 net = D(order["net"])
                 high = max(D(marks[d]["price"]) for d in window)
@@ -128,6 +150,20 @@ def independent(state: Json, signal: Json) -> Json:
                 )
             ),
         }
+        if run.get("gap_on"):
+            for field in (
+                "account_end",
+                "net_cny",
+                "return_pct",
+                "account_return_pct",
+                "giveback_pct",
+                "profit_retained_pct",
+                "days_to_double",
+                "mae_pct",
+                "mfe_pct",
+                "drawdown_pct",
+            ):
+                run[field] = None
         trial["runs"].append(run)
     return trial
 
@@ -191,7 +227,7 @@ def curve(state: Json, trials: list[Json], style: str) -> list[Json]:
                 due += residual
             if units:
                 mark = state["marks"][code].get(day)
-                if not mark or day in state["invalid"].get(code, []):
+                if not mark or not comparable(state, code, day):
                     r["missing"] = True
                 else:
                     market = D(money(units * D(mark["price"])))
@@ -270,6 +306,8 @@ def regular(state: Json) -> list[Json]:
     orders: list[Json] = []
     rows: list[Json] = []
     for i, day in enumerate(days):
+        if any(d <= day for d in state.get("calendar_gaps", [])):
+            break
         actions = []
         for order in orders:
             if i == order["apply"]:
@@ -282,7 +320,7 @@ def regular(state: Json) -> list[Json]:
                     actions.append(reason or "条款变化")
                     continue
                 point = state["fills"].get(code, {}).get(day)
-                if not point:
+                if not point or not comparable(state, code, day):
                     return rows
                 fee = amount * D(terms["buy_fee"])
                 units += (amount - fee) / D(point["price"])
@@ -307,7 +345,7 @@ def regular(state: Json) -> list[Json]:
         mark = state["marks"].get(code, {}).get(day)
         market = units * D(mark["price"]) if mark else D(0)
         r = row(day, cash - reserved, reserved, market=D(money(market)), fees=fees)
-        if units and (not mark or day in state["invalid"].get(code, [])):
+        if units and not comparable(state, code, day):
             r.update(equity=None, missing=True)
         r.update(actions=actions, units=str(units))
         rows.append(r)

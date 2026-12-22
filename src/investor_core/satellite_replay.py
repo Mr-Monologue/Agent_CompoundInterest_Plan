@@ -131,6 +131,8 @@ def experiment(
     style: str,
     *,
     decisions: set[str] | None = None,
+    views: Json | None = None,
+    marks: Json | None = None,
     channels: Json | None = None,
 ) -> Json:
     """days[0] is the signal. Decisions can only see released observations."""
@@ -142,6 +144,8 @@ def experiment(
     units = D(0)
     paid = D(0)
     pending: tuple[int, D, str] | None = None
+    sale_terms = t
+    refused = None
     receivable: dict[int, D] = {}
     series: list[D] = []
     history: list[Json] = []
@@ -174,18 +178,40 @@ def experiment(
         if i == confirmed:
             action = "确认持有"
         price = D(path[day]["price"]) if day in path else D(0)
+        current = t
+        if channels is not None:
+            updates = [d for d in channels if d <= day]
+            if updates:
+                current = channels[max(updates)]
+        if pending and channels is not None and days[i - 1] == signal_day:
+            # Orders are submitted at 10:00 on the next session. Later
+            # disclosures can block execution, never shorten a locked delay.
+            if (
+                current
+                and current.get("known_at")
+                and (
+                    not sale_terms
+                    or not sale_terms.get("known_at")
+                    or clock(current["known_at"]) >= clock(sale_terms["known_at"])
+                )
+                and clock(current["known_at"])
+                <= datetime.combine(date.fromisoformat(day), time(10), LOCAL)
+            ):
+                sale_terms = current
+            refused = refused or gate({**f, "terms": sale_terms}, day, redeem=True)
+            if not refused:
+                pending = (i - 1 + lag(sale_terms), pending[1], pending[2])
         if pending and i == pending[0]:
-            sale_terms = t
-            if channels is not None:
-                updates = [d for d in channels if d <= day]
-                if updates:
-                    sale_terms = channels[max(updates)]
-
             _, qty, reason = pending
-            rejection = (
-                gate({**f, "terms": sale_terms}, day, redeem=True) if channels is not None else None
-            )
-            if day > t.get("until", "9999-12-31"):
+            rejection = refused
+            if channels is not None:
+                rejection = (
+                    rejection
+                    or gate({**f, "terms": sale_terms}, day, redeem=True)
+                    or gate({**f, "terms": current}, day, redeem=True)
+                    or redemption_block(current, units, qty)
+                )
+            elif day > t.get("until", "9999-12-31"):
                 rejection = "渠道过期"
             rejection = rejection or redemption_block(sale_terms, units, qty)
             if rejection:
@@ -222,9 +248,19 @@ def experiment(
                         "fee": money(fee),
                     }
                 )
+            if channels is not None:
+                receipt = rejected[-1] if rejection else exits[-1]
+                receipt.update(
+                    application=days[days.index(signal_day) + 1],
+                    terms=sale_terms,
+                    confirmation=days[i + sale_terms["confirm"]]
+                    if not rejection and i + sale_terms["confirm"] < len(days)
+                    else None,
+                )
             pending = None
         reserved = STAKE if i < buy else D(0)
-        wealth = cash + reserved + sum(receivable.values(), D(0)) + units * price
+        mark = D(marks[day]["price"]) if marks and day in marks and units else price
+        wealth = cash + reserved + sum(receivable.values(), D(0)) + units * mark
         value = wealth - (CAPITAL - STAKE)
         if i <= last:
             high = max(high, wealth)
@@ -242,22 +278,34 @@ def experiment(
             and rejected[-1]["day"] < day
             and rejected[-1]["reason"] != "渠道过期"
         )
+        restriction = (
+            gate({**f, "terms": current}, day, redeem=True) if channels is not None else None
+        )
+        delay = lag(current) if not restriction else 1
         if (
             units
             and pending is None
             and i >= confirmed
             and may_request
-            and (decisions is None or day in decisions or i + lag(t) >= cutoff)
+            and (decisions is None or day in decisions or i + delay >= cutoff)
         ):
             # A decision cannot use late pricing. A previously submitted order still settles.
             visible = []
-            for offset, observed in enumerate(series):
-                if clock(path[days[buy + offset]]["known_at"]).date() > date.fromisoformat(day):
-                    break
-                visible.append(observed)
+            if views is not None and day in views:
+                view = views[day]
+                window = days[buy : i + 1]
+                if all(d in view for d in window):
+                    visible = [D(view[d]) for d in window]
+                    # The first element is the actual entry, not a later mark.
+                    visible[0] = series[0]
+            else:
+                for offset, observed in enumerate(series):
+                    if clock(path[days[buy + offset]]["known_at"]).date() > date.fromisoformat(day):
+                        break
+                    visible.append(observed)
             reason = ""
             qty = units
-            if i + lag(t) >= cutoff:
+            if i + delay >= cutoff:
                 reason = "期限"
             elif visible:
                 entry = visible[0]
@@ -275,7 +323,9 @@ def experiment(
                         qty = units / 2
             if reason:
                 signal_day = day
-                pending = (i + lag(t), qty, reason)
+                sale_terms = current
+                refused = restriction
+                pending = (i + delay, qty, reason)
                 action = (action + " " + reason + "申请").strip()
         history.append(
             {
@@ -290,7 +340,7 @@ def experiment(
             }
         )
         if decisions is not None:
-            history[-1].update(market=money(units * price), fees=money(fees))
+            history[-1].update(market=money(units * mark), fees=money(fees))
             if i == 1:
                 history[-1]["action"] = "申请 / " + history[-1]["action"]
         if i >= cutoff and not units and not receivable:
