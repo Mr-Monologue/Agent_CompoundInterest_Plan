@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal as D
 from itertools import pairwise
 from statistics import pstdev
@@ -300,6 +300,20 @@ def lag(t: Json) -> int:
     return 1 + int(t["apply_delay"]) + int(time.fromisoformat(t["cutoff"]) <= time(10))
 
 
+def earliest_pricing(day: date, terms: Json) -> date:
+    """Lower bound using only the decision date and the known channel delay.
+
+    Do not inspect future market rows. A holiday can only delay actual pricing,
+    which the replay checks separately against the observed session.
+    """
+    remaining = lag(terms)
+    while remaining:
+        day += timedelta(days=1)
+        if day.weekday() < 5:
+            remaining -= 1
+    return day
+
+
 def candidates(raw: Json, radar: Json, cut: datetime, context: Json) -> Json:
     directory = raw.get("directory", {})
     excluded: Json = {}
@@ -370,12 +384,14 @@ def candidates(raw: Json, radar: Json, cut: datetime, context: Json) -> Json:
                 "personal_eligible": None,
             }
             block = gate(offer, str(cut.date()))
-            if not block and offer["terms"].get("until", "9999-12-31") <= str(cut.date()):
+            earliest = str(earliest_pricing(cut.date(), offer["terms"])) if not block else None
+            if earliest and earliest > offer["terms"].get("until", "9999-12-31"):
                 block = "受理时渠道条件已过期"
             tools[c] = {
                 "family": family,
                 "proxy": proxy,
                 "admitted": True,
+                "earliest_pricing": earliest,
                 "blocked": block,
                 "selected": False,
             }
