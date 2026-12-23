@@ -211,7 +211,8 @@ def ingest(state: Json, raw: Json, radar: Json, cut: datetime, timely: bool) -> 
         for d in series.get("conflicts", []):
             if d in days and d not in state["invalid"].setdefault(code, []):
                 state["invalid"][code].append(d)
-    if timely and today not in state["decisions"]:
+    first_close = timely and today not in state["decisions"]
+    if first_close or today in state["decisions"]:
         for f in [*raw.get("funds", []), raw.get("original")]:
             if not f or not at_cut(f, cut):
                 continue
@@ -219,10 +220,17 @@ def ingest(state: Json, raw: Json, radar: Json, cut: datetime, timely: bool) -> 
             if t and not at_cut(t, cut):
                 continue
             changes = state["channels"].setdefault(f["code"], {})
-            changes[today] = t
-            # Preserve the received packet verbatim in snapshots, but record
-            # the effective version in the decision journal.
-            changes[today] = channel_at(changes, today, {})
+            if first_close:
+                changes[today] = t
+                changes[today] = channel_at(changes, today, {})
+            elif t and t.get("known_at"):
+                # Do not replace the date-keyed first decision. A later receipt
+                # is visible to subsequent sessions, including a missed one.
+                received = cut.isoformat()
+                prior = changes.get(received)
+                if not prior or clock(t["known_at"]) >= clock(prior["known_at"]):
+                    changes[received] = t
+    if first_close:
         # The first close owns the exit decision. A later correction may
         # change valuations and future decisions, never this information set.
         for code in {s["code"] for s in state["signals"]}:
@@ -394,6 +402,12 @@ def run(
         {
             "today": today,
             "evidence_schema": "S03-R2",
+            # Terms can change even when the instrument is absent from the screen.
+            "channel_facts": {
+                f["code"]: f["terms"]
+                for f in raw.get("funds", [])
+                if f.get("terms") and at_cut(f, cut) and at_cut(f["terms"], cut)
+            },
             "status": status,
             "portfolio": portfolio,
             "holidays": raw.get("holidays", []),

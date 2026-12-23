@@ -125,7 +125,11 @@ def compare(days: list[str], old: Json, new: Json, fund: Json, original: Json) -
 
 
 def channel_at(changes: Json, day: str, default: Json, *, application: bool = False) -> Json:
-    """Observation date restricts availability. Disclosure time orders versions."""
+    """Date keys lock the first close. ISO timestamps record later receipts.
+
+    A timestamp sorts after its own YYYY-MM-DD key, so it only participates
+    on subsequent days. Disclosure time orders eligible versions as before.
+    """
     cutoff = datetime.combine(date.fromisoformat(day), time(10) if application else time.max, LOCAL)
     latest = default
     unknown = False
