@@ -24,7 +24,7 @@ from investor_core.satellite_radar import (
 from investor_core.satellite_replay import channel_at
 from investor_core.satellite_sources import REFERENCE, Feed
 from investor_core.satellite_value import report
-from investor_core.shadow_forward import admit, four_weeks, verified
+from investor_core.shadow_forward import admit, closing_data, four_weeks, verified
 from investor_core.shadow_quality import supplement
 
 DAILY = "今天市场有什么变化,有没有新机会,昨天的判断怎么样"
@@ -62,6 +62,17 @@ def open_book(root: Path) -> tuple[Json, Json]:
     """Atomic append-only index lives outside the account, so a lost directory is detectable."""
     index = root.parent / ("." + root.name + "-s03-index")
     commits = sorted(index.glob("*.json"))
+    records = {
+        p.relative_to(root / "records").with_suffix("").as_posix()
+        for p in (root / "records").rglob("*.json")
+    }
+    indexed = [load(p).get("id") for p in commits]
+    if commits and (
+        any(p.name != f"{i:08}.json" for i, p in enumerate(commits, 1))
+        or len(set(indexed)) != len(commits)
+        or records != set(indexed)
+    ):
+        raise ValueError("研究断档, 索引与记录不一一对应或存在分叉")
     if not commits:
         if (root / "records").exists() and not (root / "initial.json").exists():
             raise ValueError("研究断档, 缺少账户标识")
@@ -69,9 +80,21 @@ def open_book(root: Path) -> tuple[Json, Json]:
             raise ValueError("研究断档, 缺少索引, 不自动重开")
         if (index / "pending").exists() and not (root / "initial.json").exists():
             raise ValueError("研究断档, 首次写入中断, 请恢复初始账户")
+        if (index / "pending").exists():
+            initial = load(root / "initial.json")
+            if load(index / "pending") != {"initial": version_key(initial)} or len(records) > 1:
+                raise ValueError("研究断档, 无效的首笔事务")
+            if records:
+                key = next(iter(records))
+                pending = load(root / "records" / (key + ".json"))
+                if (
+                    version_key(pending) != key
+                    or pending["result"]["sequence"] != 1
+                    or pending["state"]["initial"] != version_key(initial)
+                    or pending["result"]["previous"] is not None
+                ):
+                    raise ValueError("研究断档, 首笔记录不一致")
         return {}, {}
-    if len(commits) != int(commits[-1].stem):
-        raise ValueError("研究断档, 记录序号不连续")
     head = load(commits[-1])
     try:
         value = load(root / "records" / (head["id"] + ".json"))
@@ -135,6 +158,27 @@ def quote_basis(raw: Json, code: str) -> str:
     return "TOTAL_RETURN" if basis == "UNIT_NAV" else str(basis)
 
 
+def continuous_nav(state: Json, code: str, path: Json, start: str) -> None:
+    """Reinvest each ex-date once on the journal scale, independent of the feed window."""
+    marks = state["marks"][code]
+    history = {d: row for d, row in marks.items() if "unit_nav" in row}
+    for day, row in path.items():
+        if day >= start and (
+            day not in history or clock(row["known_at"]) >= clock(history[day]["known_at"])
+        ):
+            history[day] = row
+    factor = D(1)
+    for day, row in sorted(history.items()):
+        nav = D(str(row["unit_nav"]))
+        factor *= 1 + D(str(row["distribution"])) / nav
+        price = str(nav * factor)
+        # Revalue later marks on correction. Never amend a fill or an earlier decision view.
+        if day in path:
+            path[day] = {**row, "price": price}
+        elif day in marks:
+            marks[day] = {**row, "price": price}
+
+
 def ingest(state: Json, raw: Json, radar: Json, cut: datetime, timely: bool) -> None:
     today = str(cut.date())
     days = state["days"]
@@ -184,6 +228,8 @@ def ingest(state: Json, raw: Json, radar: Json, cut: datetime, timely: bool) -> 
         marks = state["marks"].setdefault(code, {})
         fills = state["fills"].setdefault(code, {})
         basis = quote_basis(raw, code)
+        if raw["paths"][code].get("basis") == "UNIT_NAV":
+            continuous_nav(state, code, path, days[0])
         for d in path:
             if d < days[0] or d > days[-1]:
                 continue
@@ -360,6 +406,8 @@ def run(
     portfolio = portfolio_at(portfolio, cut)
     packet = {"raw": raw, "context": portfolio, "cutoff": cut.isoformat()}
     key = version_key(packet)
+    if plan:
+        raw = closing_data(raw, cut)
     radar = sense(raw, cut)
     # Admission and execution must agree on a recaptured stale channel.
     # Resolve a copy only; the immutable packet retains the source terms.
@@ -528,6 +576,22 @@ def run(
         "personal_execution": None,
     }
     report(result, state)
+    if plan:
+
+        def tool_block(f: Json, amount: D | None = None) -> str | None:
+            if today not in radar["paths"].get(f["code"], {}):
+                return "缺少有效收盘报价"
+            return gate(f, today, amount)
+
+        result["forward"]["admission"] = {
+            "market": timely,
+            "regular_due": today in plan["dates"],
+            "regular_block": tool_block(raw["original"], D(plan["amount"])),
+            "satellite_blocks": {f["code"]: tool_block(f) for f in funds},
+            "comparable": {
+                k: v.get("equity") is not None for k, v in result["comparison"]["paths"].items()
+            },
+        }
     verified(state, result, current is None and bool(proposal), bool(plan))
     if state.get("verified"):
         valid = sorted(state["verified"])
@@ -543,6 +607,18 @@ def run(
         result["snapshot"] = f"shadow://snapshots/{key}.json"
     name = version_key(result) + ".json"
     result["record"] = "shadow://reports/" + name if portable else str(root / "reports" / name)
+    if not previous:
+        # A crash can leave a fully written first report before its index.
+        pending_reports = list((root / "reports").glob("*.json"))
+        if pending_reports:
+            saved = load(pending_reports[0])
+            if (
+                len(pending_reports) != 1
+                or {**saved, "record": result["record"], "snapshot": result["snapshot"]} != result
+            ):
+                raise ValueError("首笔未完成, 请恢复原输入")
+            result = saved
+            name = pending_reports[0].name
     save_once(root / "reports" / name, result)
     publish(root, state, result)
     if not previous:

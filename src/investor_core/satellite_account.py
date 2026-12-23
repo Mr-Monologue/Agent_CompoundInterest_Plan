@@ -334,8 +334,10 @@ def regular(state: Json) -> list[Json]:
                 actions.append("确认")
         reserved = amount * sum(o["price"] > i for o in orders)
         if day in spec["dates"]:
-            t = terms_on(state, code, day, fund["terms"])
+            t = terms_on(state, code, day, fund.get("terms") or {})
             reason = gate({**fund, "terms": t}, day, amount)
+            if state.get("admitted_plan") and day not in state["decision_days"].get(code, []):
+                reason = "无按时定投收盘证据, 不补申请"
             if reason or cash - reserved < amount:
                 actions.append(reason or "资金不足")
             else:
