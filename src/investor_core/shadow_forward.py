@@ -7,8 +7,9 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal as D
 
 from investor_core.personal_brief import Json
-from investor_core.satellite_radar import at_cut, clock, gate, sense
+from investor_core.satellite_radar import at_cut, clock, sense
 from investor_core.satellite_value import comparison
+from investor_core.shadow_quality import calendar
 
 
 def check_payload(value: object) -> None:
@@ -33,10 +34,52 @@ def check_payload(value: object) -> None:
         for item in value:
             check_payload(item)
     elif isinstance(value, str) and re.search(
-        r"(?i)^(?:synthetic:|bearer )|[?&](?:key|token|api[_-]?key|signature)=|https?://[^/]+@",
+        r"(?i)^(?:synthetic:|bearer )|[?&](?:key|token|api[_-]?key|signature)=[^\s\x22\x27&]|https?://[^/]+@",
         value,
     ):
         raise ValueError("拒绝样本或带认证资料的来源")
+
+
+def closing_data(raw: Json, cut: datetime) -> Json:
+    """Keep the original packet intact. Only finished CN daily bars enter the journal."""
+
+    def complete(item: Json) -> bool:
+        return all(
+            item.get(k, True) is True
+            for k in ("complete", "is_final", "final", "closed", "close_confirmed")
+        ) and item.get("status", "CLOSED") in {"CLOSED", "FINAL", "COMPLETE", "收盘"}
+
+    paths = {}
+    for code, series in raw["paths"].items():
+        rows = []
+        for row in series["rows"]:
+            known = clock(row["known_at"])
+            if known.date() == date.fromisoformat(row["day"]) and known.hour < 15:
+                continue
+            if not complete(row) or (row["day"] == str(cut.date()) and not complete(series)):
+                continue
+            rows.append(row)
+        paths[code] = {**series, "rows": rows}
+
+    def instrument(f: Json) -> Json:
+        terms = f.get("terms")
+        if (
+            not f.get("known_at")
+            or not at_cut(f, cut)
+            or not f.get("source")
+            or not terms
+            or not terms.get("known_at")
+            or not at_cut(terms, cut)
+        ):
+            return {**f, "terms": None}
+        return f
+
+    return {
+        **raw,
+        "paths": paths,
+        "original": instrument(raw["original"]),
+        "funds": [instrument(f) for f in raw.get("funds", [])],
+    }
 
 
 def admit(raw: Json, now: datetime) -> Json:
@@ -52,6 +95,10 @@ def admit(raw: Json, now: datetime) -> Json:
         or cut.hour < 15
         or cut.weekday() >= 5
         or str(cut.date()) in raw.get("holidays", [])
+        or str(cut.date()) in calendar(cut.date())["holidays"]
+        or proof.get("market_closed", True) is not True
+        or proof.get("close_complete", True) is not True
+        or proof.get("session_status", "CLOSED") != "CLOSED"
         or not all(
             proof.get(k) is True
             for k in (
@@ -76,6 +123,7 @@ def admit(raw: Json, now: datetime) -> Json:
         or any(not at_cut(desc, cut) for desc in raw["directions"].values())
     ):
         raise ValueError("未通过当日真实证据及存储许可检查")
+    raw = closing_data(raw, cut)
     plan = raw["shadow_plan"]
     original = raw["original"]
     regular = plan["regular"]
@@ -86,32 +134,18 @@ def admit(raw: Json, now: datetime) -> Json:
         or not regular["dates"]
         or sorted(set(regular["dates"])) != regular["dates"]
         or D(regular["amount"]) <= 0
-        or gate(original, str(cut.date()), D(regular["amount"]))
     ):
         raise ValueError("事前定投约定未核实")
     radar = sense(raw, cut)
     if (
         radar.get("blocked")
-        or radar["gaps"]
+        or set(radar["gaps"]).intersection(raw["directions"])
         or radar["sessions"][-1] != str(cut.date())
         or not radar["all"]
         or radar["coverage"][0] != radar["coverage"][1]
         or radar["amount_coverage"] != radar["coverage"][1]
     ):
         raise ValueError("行情或成交额未通过准入")
-    for f in [original, *raw.get("funds", [])]:
-        code = f["code"]
-        if (
-            not f.get("known_at")
-            or not at_cut(f, cut)
-            or not f.get("terms")
-            or not at_cut(f["terms"], cut)
-            or not f["terms"].get("known_at")
-            or not f.get("source")
-            or raw["paths"][code].get("basis") not in {"UNIT_NAV", "TOTAL_RETURN"}
-            or str(cut.date()) not in radar["paths"][code]
-        ):
-            raise ValueError("缺少可比报价或渠道时点")
     return {**regular, "instrument": original, "known_at": plan["known_at"]}
 
 
@@ -119,12 +153,7 @@ def verified(state: Json, result: Json, first: bool, authorized: bool) -> None:
     if not authorized or result["mode"] != "PUBLIC" or not first or result["status"] != "收盘":
         return
     day = result["cutoff"][:10]
-    if (
-        day != result["valuation"]
-        or result["calendar_gaps"]
-        or result["calendar_conflicts"]
-        or any(row.get("equity") is None for row in result["comparison"]["paths"].values())
-    ):
+    if day != result["valuation"] or result["calendar_gaps"] or result["calendar_conflicts"]:
         return
     state.setdefault("verified", {}).setdefault(day, result["evidence_id"])
 
@@ -150,8 +179,20 @@ def four_weeks(state: Json, result: Json) -> Json:
     if gaps or any(d <= until for d in result["calendar_gaps"] + result["calendar_conflicts"]):
         review["status"] = "四周有缺口, 不判胜负"
         return review
+    curves = result["projection"]["curves"]
+    if any(
+        [
+            row["day"]
+            for row in rows
+            if start <= row["day"] <= until and row.get("equity") is not None
+        ]
+        != days
+        for rows in curves.values()
+    ):
+        review["status"] = "四周估值不可比, 不判胜负"
+        return review
     review.update(
         status="四周待独立评价",
-        comparison=comparison(result["projection"]["curves"], days[-1], start),
+        comparison=comparison(curves, days[-1], start),
     )
     return review

@@ -205,6 +205,8 @@ def respond(
         return answer(result, query, "本地索引已校验, 跨会话未验证", state)
     pin = os.getenv("INVESTOR_SHADOW_ACCOUNT")
     remote = location.startswith("https://")
+    if remote and (personal or quotes):
+        raise ValueError("云端仅允许公开研究")
     if remote and (not pin or os.getenv("CI") or os.getenv("GITHUB_ACTIONS")):
         raise ValueError("缺少已绑定私有账户或运行环境不符")
     store: Objects = PrivateObject(location) if remote else Local(Path(location))
@@ -212,6 +214,8 @@ def respond(
         if not root or not weekly or quotes or personal:
             raise ValueError("仅可从已有研究目录初始化存储并回读周报")
         validate(root)
+        if remote and load(root / "initial.json")["mode"] != "PUBLIC":
+            raise ValueError("云端仅允许公开研究")
         seed(store, root, pin)
     elif root:
         raise ValueError("已绑定存储, 不能另选账户目录")

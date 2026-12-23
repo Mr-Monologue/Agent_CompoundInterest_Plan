@@ -20,6 +20,7 @@ import httpx
 from investor_core.personal_advice import version_key
 from investor_core.personal_brief import load
 from investor_core.satellite_journal import open_book
+from investor_core.shadow_forward import check_payload
 
 LOST = "研究断档或版本校验失败, 禁止重开账户"
 CONFLICT = "研究版本冲突, 请重新读取"
@@ -128,6 +129,7 @@ def validate(root: Path) -> str:
     if (idx / "pending").is_file() and load(idx / "pending") != {"initial": version_key(initial)}:
         raise ValueError(LOST)
     previous = None
+    reports = set()
     for number, file in enumerate(commits, 1):
         key = load(file)["id"]
         if file.name != f"{number:08}.json" or not re.fullmatch("[0-9a-f]{24}", key):
@@ -136,6 +138,7 @@ def validate(root: Path) -> str:
         r = item["result"]
         state = item["state"]
         name = r["record"].replace(chr(92), "/").split("/")[-1]
+        reports.add(name)
         if (
             version_key(item) != key
             or state["initial"] != version_key(initial)
@@ -149,11 +152,67 @@ def validate(root: Path) -> str:
         ):
             raise ValueError(LOST)
         previous = r["record"]
+    actual = {
+        p.relative_to(root / "reports").as_posix() for p in (root / "reports").rglob("*.json")
+    }
+    if (commits and (actual != reports or len(reports) != len(commits))) or (
+        not commits and len(actual) > 1
+    ):
+        raise ValueError(LOST)
     open_book(root)
     return str(initial["account"])
 
 
-def pack(root: Path) -> bytes:
+def check_public(value: object) -> None:
+    """Reject historical personal inputs and derived facts, even inside raw JSON strings."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            name = re.sub("[^a-z]", "", key.lower())
+            if item and (
+                name
+                in {
+                    "context",
+                    "held",
+                    "heldproxy",
+                    "heldoverlap",
+                    "baskets",
+                    "watch",
+                    "priceimpact",
+                    "valuecny",
+                    "corealerts",
+                    "usespersonal",
+                    "sample",
+                    "private",
+                    "portfolio",
+                    "personal",
+                    "researchpairs",
+                    "suitability",
+                    "accountnumber",
+                    "brokeraccount",
+                    "transactions",
+                    "realorders",
+                }
+                or name.startswith(("personal", "private", "portfolio", "broker"))
+                or (
+                    key != "incomplete same-quarter holdings"
+                    and name.endswith(("holdings", "holding", "watchlist"))
+                )
+            ):
+                raise ValueError("含未获准外传的个人资料")
+            check_public(item)
+    elif isinstance(value, list):
+        for item in value:
+            check_public(item)
+    elif isinstance(value, str) and value.lstrip().startswith(("{", "[")):
+        try:
+            nested = json.loads(value)
+        except ValueError:
+            raise ValueError("嵌套归档内容无法核实") from None
+        check_payload(nested)
+        check_public(nested)
+
+
+def pack(root: Path, *, public_only: bool = False) -> bytes:
     account = validate(root)
     files = {}
     for prefix, folder in (("book", root), ("index", index(root))):
@@ -168,6 +227,25 @@ def pack(root: Path) -> bytes:
             if not FILE.fullmatch(name):
                 raise ValueError("研究目录包含未批准文件")
             files[name] = path.read_text(encoding="utf-8")
+            if public_only:
+                item = json.loads(files[name])
+                if name == "book/initial.json" and item.get("mode") != "PUBLIC":
+                    raise ValueError("仅允许迁移公开研究")
+                if name.startswith("book/cache/") and (
+                    set(item) != {"source", "raw"}
+                    or urlsplit(item["source"]["url"]).hostname
+                    not in {
+                        "fundf10.eastmoney.com",
+                        "fund.eastmoney.com",
+                        "quotes.sina.cn",
+                        "q.stock.sohu.com",
+                        "push2his.eastmoney.com",
+                        "web.ifzq.gtimg.cn",
+                    }
+                ):
+                    raise ValueError("非公开研究缓存")
+                check_payload(item)
+                check_public(item)
     payload = json.dumps(
         {"schema": 1, "account": account, "files": files}, sort_keys=True, ensure_ascii=False
     ).encode()
@@ -198,10 +276,18 @@ def restore(body: bytes, root: Path, pin: str | None = None) -> None:
         raise ValueError(LOST) from None
 
 
+def external(store: Objects, root: Path) -> bool:
+    if isinstance(store, Local):
+        return False
+    # Synthetic transport exercises are local only. No live endpoint accepts samples.
+    isolated = isinstance(getattr(store, "transport", None), httpx.MockTransport)
+    return not isolated or load(root / "initial.json")["mode"] != "SYNTHETIC"
+
+
 def seed(store: Objects, source: Path, pin: str | None = None) -> None:
     if pin and validate(source) != pin:
         raise ValueError(LOST)
-    body = pack(source)
+    body = pack(source, public_only=external(store, source))
     if store.read() is not None:
         raise ValueError(CONFLICT)
     store.put(body, None)
@@ -220,9 +306,10 @@ def checkout(store: Objects, pin: str | None = None) -> Iterator[Path]:
     with TemporaryDirectory() as folder:
         root = Path(folder) / "s03"
         restore(body, root, pin)
-        updated_before = pack(root)
+        public_only = external(store, root)
+        updated_before = pack(root, public_only=public_only)
         yield root
-        updated = pack(root)
+        updated = pack(root, public_only=public_only)
         if updated != updated_before:
             store.put(updated, tag)
             verified = store.read()
