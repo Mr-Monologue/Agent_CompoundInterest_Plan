@@ -124,6 +124,25 @@ def compare(days: list[str], old: Json, new: Json, fund: Json, original: Json) -
     }
 
 
+def channel_at(changes: Json, day: str, default: Json, *, application: bool = False) -> Json:
+    """Observation date restricts availability. Disclosure time orders versions."""
+    cutoff = datetime.combine(date.fromisoformat(day), time(10) if application else time.max, LOCAL)
+    latest = default
+    unknown = False
+    for observed in sorted(changes):
+        if observed > day:
+            break
+        terms = changes[observed]
+        if not terms or not terms.get("known_at"):
+            unknown = True
+            continue
+        stamp = clock(terms["known_at"])
+        if stamp <= cutoff and (not latest.get("known_at") or stamp >= clock(latest["known_at"])):
+            latest = terms
+            unknown = False
+    return {} if unknown else latest
+
+
 def experiment(
     days: list[str],
     path: Json,
@@ -178,26 +197,22 @@ def experiment(
         if i == confirmed:
             action = "确认持有"
         price = D(path[day]["price"]) if day in path else D(0)
-        current = t
-        if channels is not None:
-            updates = [d for d in channels if d <= day]
-            if updates:
-                current = channels[max(updates)]
+        current = channel_at(channels, day, t) if channels is not None else t
         if pending and channels is not None and days[i - 1] == signal_day:
-            # Orders are submitted at 10:00 on the next session. Later
-            # disclosures can block execution, never shorten a locked delay.
+            # Only the terms known by submission can set its lag and charges.
+            submitted = channel_at(channels, day, sale_terms, application=True)
+            # A suspended redemption can reopen before submission. Other
+            # missing qualifications at the signal remain disqualifying.
             if (
-                current
-                and current.get("known_at")
-                and (
-                    not sale_terms
-                    or not sale_terms.get("known_at")
-                    or clock(current["known_at"]) >= clock(sale_terms["known_at"])
-                )
-                and clock(current["known_at"])
-                <= datetime.combine(date.fromisoformat(day), time(10), LOCAL)
+                sale_terms.get("sell") is False
+                and submitted.get("sell") is True
+                and sale_terms.get("known_at")
+                and clock(submitted["known_at"]) > clock(sale_terms["known_at"])
             ):
-                sale_terms = current
+                refused = gate(
+                    {**f, "terms": {**sale_terms, "sell": True}}, signal_day, redeem=True
+                )
+            sale_terms = submitted
             refused = refused or gate({**f, "terms": sale_terms}, day, redeem=True)
             if not refused:
                 pending = (i - 1 + lag(sale_terms), pending[1], pending[2])
