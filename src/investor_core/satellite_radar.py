@@ -314,7 +314,9 @@ def earliest_pricing(day: date, terms: Json) -> date:
     return day
 
 
-def candidates(raw: Json, radar: Json, cut: datetime, context: Json) -> Json:
+def candidates(
+    raw: Json, radar: Json, cut: datetime, context: Json, *, approved_feed: bool = False
+) -> Json:
     directory = raw.get("directory", {})
     excluded: Json = {}
     groups: Json = {}
@@ -375,7 +377,7 @@ def candidates(raw: Json, radar: Json, cut: datetime, context: Json) -> Json:
                 **f,
                 "family": family,
                 "price_only": price_only(raw, c),
-                "public_only": raw["mode"] == "PUBLIC",
+                "public_only": raw["mode"] == "PUBLIC" and not approved_feed,
                 "outside": outside if context else None,
                 "concentration": money(sum(weights.values(), D(0))),
                 "retained_names": stable,

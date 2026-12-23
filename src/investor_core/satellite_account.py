@@ -297,7 +297,7 @@ def allocate(state: Json, trials: list[Json], style: str) -> None:
 
 def regular(state: Json) -> list[Json]:
     """The locked recurring program spends from its own identical opening cash."""
-    spec = state["policy"]["dca"]
+    spec = state["policy"]["dca"] or state.get("admitted_plan")
     if not spec:
         return []
     fund = spec["instrument"]
@@ -305,7 +305,7 @@ def regular(state: Json) -> list[Json]:
     cash = CAPITAL
     units = fees = D(0)
     amount = D(spec["amount"])
-    days = state["days"]
+    days = [d for d in state["days"] if d >= spec.get("start", "")]
     orders: list[Json] = []
     rows: list[Json] = []
     for i, day in enumerate(days):

@@ -573,6 +573,8 @@ def main() -> None:
         "--personal", type=Path, nargs="?", const=True, metavar="PACKET",
         help="Read the project private packet, or an explicit packet path, without Core",
     )
+    brief.add_argument("--seed-shadow-store", action="store_true",
+                       help="Import an existing S03 journal into an empty configured store")
     brief.add_argument("--previous", type=Path, help="Compare with a saved personal brief")
     brief.add_argument("--batch-only", action="store_true")
     brief.add_argument("--details", action="store_true", help="Show the full personal brief")
@@ -679,6 +681,10 @@ def main() -> None:
     flow.add_argument("--confirmation", default="")
     flow.add_argument("--parent", default="")
     args = parser.parse_args()
+    if args.command == "research-brief" and args.seed_shadow_store and (
+        (args.question or "").strip().rstrip("?\uff1f") != "本周影子投资表现怎么样"
+    ):
+        parser.error("初始化仅限本周影子投资表现查询")
     result: Any
     if args.command == "exit-replay":
         from investor_core.exit_replay import collect, history, render, replay
@@ -710,10 +716,12 @@ def main() -> None:
         from investor_core.satellite_daily import QUESTION
         from investor_core.satellite_daily import brief as satellite_brief
         from investor_core.satellite_journal import DAILY, WEEK
-        from investor_core.satellite_journal import run as continuous
+        from investor_core.shadow_daily import QUESTIONS, respond
 
         query = args.question.strip().rstrip("?\uff1f").replace("\uff0c", ",")
-        if query.replace("、", ",") in {DAILY, WEEK.replace("、", ","), "本周影子复盘"}:
+        if query in QUESTIONS or query.replace("、", ",") in {
+            DAILY, WEEK.replace("、", ","), "本周影子复盘"
+        }:
             if (
                 args.previous
                 or args.start
@@ -726,13 +734,16 @@ def main() -> None:
             ):
                 parser.error("S03 automatically resumes its own shadow account")
             try:
-                result = continuous(
-                    args.research_state_dir or Path(".recovery/s03"),
+                result = respond(
+                    args.research_state_dir,
                     args.end,
                     args.quotes,
                     personal_packet_path(args.personal) if args.personal else None,
-                    query.replace("、", ",") != DAILY,
+                    DAILY if query.replace("、", ",") == DAILY else query,
+                    args.seed_shadow_store,
                 )
+            except sqlite3.Error:
+                parser.exit(2, "研究存储不可用, 未重开账户\n")
             except (
                 ValueError,
                 KeyError,
