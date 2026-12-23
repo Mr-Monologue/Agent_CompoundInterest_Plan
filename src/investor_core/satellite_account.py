@@ -43,6 +43,52 @@ def comparable(state: Json, code: str, day: str) -> bool:
     )
 
 
+def entitlement(point: Json, entry: str) -> D:
+    """Shares per purchased unit. An ex-date purchase has no right to that dividend."""
+    factor = D(1)
+    for day, ratio in sorted(point["reinvest"].items()):
+        if day > entry:
+            factor *= D(ratio)
+    return factor
+
+
+def lot_price(point: Json, entry: str, opening: Json) -> D:
+    if "unit_nav" not in point or "unit_nav" not in opening:
+        return D(point["price"])
+    if "reinvest" in point:
+        return D(str(point["unit_nav"])) * entitlement(point, entry)
+    # Pre-R2 locked receipts used the journal's total-return scale.
+    return D(point["price"]) * D(str(opening["unit_nav"])) / D(opening["price"])
+
+
+def lot_prices(points: Json, entry: str, opening: Json) -> Json:
+    result = {}
+    for day, point in points.items():
+        if day >= entry:
+            price = lot_price(point, entry, opening)
+            ratio = price / D(str(point["unit_nav"])) if "unit_nav" in point else D(1)
+            result[day] = {**point, "price": str(price), "share_scale": str(ratio)}
+    return result
+
+
+def lot_views(views: Json, path: Json, entry: str) -> Json:
+    # A previous decision must use its own factor version, never today's revision.
+    result = {}
+    for day, view in views.items():
+        if entry not in view or day not in path:
+            continue
+        point = path[day]
+        scale = D(1)
+        if "reinvest" in point:
+            for ex, ratio in sorted(point["reinvest"].items()):
+                if ex <= entry:
+                    scale *= D(ratio)
+        else:
+            scale = D(view[entry]) / D(str(path[entry]["unit_nav"]))
+        result[day] = {d: str(D(v) / scale) for d, v in view.items() if d >= entry}
+    return result
+
+
 def independent(state: Json, signal: Json) -> Json:
     """Recompute only from the original instruction, never today's admission list."""
     code = signal["code"]
@@ -59,7 +105,9 @@ def independent(state: Json, signal: Json) -> Json:
     target = end or days[-1]
     control = None
     if target in marks and target > days[0] and target not in state["invalid"].get(code, []):
-        control = money(STAKE * (D(marks[target]["price"]) / D(signal["start_price"]) - 1))
+        start = path.get(days[0], {})
+        price = lot_price(marks[target], days[0], start)
+        control = money(STAKE * (price / D(str(start.get("unit_nav", signal["start_price"]))) - 1))
     trial: Json = {
         "id": signal["id"],
         "signal": signal,
@@ -84,6 +132,24 @@ def independent(state: Json, signal: Json) -> Json:
         if block:
             trial.update(blocked=block, cancel_on=execution)
             return trial
+    views = state.get("views", {}).get(code, {})
+    entry_move = None
+    if len(days) > buy and days[buy] in path:
+        execution = days[buy]
+        opening = path[execution]
+        start = path.get(days[0], {})
+        entry_move = money(
+            STAKE
+            * (
+                lot_price(opening, days[0], start)
+                / D(str(start.get("unit_nav", signal["start_price"])))
+                - 1
+            )
+        )
+        if "unit_nav" in opening:
+            views = lot_views(views, path, execution)
+            marks = lot_prices(marks, execution, opening)
+            path = lot_prices(path, execution, opening)
     decisions = set(state["decision_days"].get(code, []))
     for style in RULES["exit"]:
         run = experiment(
@@ -92,8 +158,9 @@ def independent(state: Json, signal: Json) -> Json:
             fund,
             style,
             decisions=decisions,
+            lot_nav=bool(entry_move is not None and "unit_nav" in path[days[buy]]),
             marks=marks,
-            views=state.get("views", {}).get(code, {}),
+            views=views,
             channels=state["channels"].get(code, {}),
         )
         if gap and not run["horizon_complete"]:
@@ -106,15 +173,20 @@ def independent(state: Json, signal: Json) -> Json:
             start = days.index(order["pricing"])
             window = days[start : start + 21]
             if len(window) == 21 and all(comparable(state, code, d) for d in window):
+                # Holding instead of selling starts with the exact shares sold.
+                # A revision before this exit cannot change that quantity.
                 qty = D(order["units"])
                 net = D(order["net"])
-                high = max(D(marks[d]["price"]) for d in window)
-                delta = money(net - qty * D(marks[window[-1]]["price"]))
+                sale = state["fills"][code][window[0]]
+                proceeds = D(str(sale.get("unit_nav", sale["price"])))
+                held = [lot_price(state["marks"][code][d], window[0], sale) for d in window]
+                high = max(held)
+                delta = money(net - qty * held[-1])
                 order.update(
                     review_on=window[-1],
                     net_vs_hold_cny=delta,
                     wrong_20=D(delta) < 0,
-                    missed_cny=money(qty * max(D(0), high - D(path[window[0]]["price"]))),
+                    missed_cny=money(qty * max(D(0), high - proceeds)),
                 )
                 order["progress"].update(
                     net_vs_hold_cny=delta, price_rebound_cny=order["missed_cny"]
@@ -133,15 +205,11 @@ def independent(state: Json, signal: Json) -> Json:
         execution = run["pricing"]
         run["execution"] = {
             "fees": run["fees"],
-            "entry_move": money(
-                STAKE * (D(path[execution]["price"]) / D(signal["start_price"]) - 1)
-            )
-            if execution
-            else None,
+            "entry_move": entry_move if execution else None,
             "exit_slippage": money(
                 sum(
                     (
-                        D(o["units"])
+                        D(o.get("entry_units", o["units"]))
                         * (D(path[o["pricing"]]["price"]) - D(path[o["signal"]]["price"]))
                         for o in run["exits"]
                     ),
@@ -228,8 +296,7 @@ def curve(state: Json, trials: list[Json], style: str) -> list[Json]:
                 mark = state["marks"][code].get(day)
                 if not mark or not comparable(state, code, day):
                     r["missing"] = True
-                else:
-                    market = D(money(units * D(mark["price"])))
+                # The ledger already values this lot on its own purchase scale.
             r["cash"] = money(D(r["cash"]) + D(last["cash"]) - CAPITAL)
             if not D(last["receivable"]):
                 market += residual
@@ -304,6 +371,7 @@ def regular(state: Json) -> list[Json]:
     code = fund["code"]
     cash = CAPITAL
     units = fees = D(0)
+    lots: list[tuple[str, D]] = []
     amount = D(spec["amount"])
     days = [d for d in state["days"] if d >= spec.get("start", "")]
     orders: list[Json] = []
@@ -326,7 +394,7 @@ def regular(state: Json) -> list[Json]:
                 if not point or not comparable(state, code, day):
                     return rows
                 fee = amount * D(terms["buy_fee"])
-                units += (amount - fee) / D(point["price"])
+                lots.append((day, (amount - fee) / D(str(point.get("unit_nav", point["price"])))))
                 cash -= amount
                 fees += fee
                 actions.append("定投计价")
@@ -348,7 +416,14 @@ def regular(state: Json) -> list[Json]:
                 reserved += amount
                 actions.append("定投预留")
         mark = state["marks"].get(code, {}).get(day)
-        market = units * D(mark["price"]) if mark else D(0)
+        units = sum(
+            (
+                qty * entitlement(mark, entry) if mark and "reinvest" in mark else qty
+                for entry, qty in lots
+            ),
+            D(0),
+        )
+        market = units * D(str(mark.get("unit_nav", mark["price"]))) if mark else D(0)
         r = row(day, cash - reserved, reserved, market=D(money(market)), fees=fees)
         if units and not comparable(state, code, day):
             r.update(equity=None, missing=True)

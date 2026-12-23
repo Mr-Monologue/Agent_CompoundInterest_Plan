@@ -157,6 +157,7 @@ def experiment(
     views: Json | None = None,
     marks: Json | None = None,
     channels: Json | None = None,
+    lot_nav: bool = False,
 ) -> Json:
     """days[0] is the signal. Decisions can only see released observations."""
     t = f["terms"]
@@ -222,23 +223,27 @@ def experiment(
                 pending = (i - 1 + lag(sale_terms), pending[1], pending[2])
         if pending and i == pending[0]:
             _, qty, reason = pending
+            # Model quantities use the entry scale. Channel limits and receipts
+            # use real fund units after reinvestment known on the pricing date.
+            scale = D(path[day]["share_scale"]) if lot_nav else D(1)
+            held, requested = units * scale, qty * scale
             rejection = refused
             if channels is not None:
                 rejection = (
                     rejection
                     or gate({**f, "terms": sale_terms}, day, redeem=True)
                     or gate({**f, "terms": current}, day, redeem=True)
-                    or redemption_block(current, units, qty)
+                    or redemption_block(current, held, requested)
                 )
             elif day > t.get("until", "9999-12-31"):
                 rejection = "渠道过期"
-            rejection = rejection or redemption_block(sale_terms, units, qty)
+            rejection = rejection or redemption_block(sale_terms, held, requested)
             if rejection:
                 rejected.append(
                     {
                         "signal": signal_day,
                         "day": day,
-                        "units": str(qty),
+                        "units": str(requested),
                         "reason": rejection,
                         "trigger": reason,
                     }
@@ -262,8 +267,9 @@ def experiment(
                         "pricing": day,
                         "reason": reason,
                         "net": money(net),
+                        **({"entry_units": str(qty)} if scale != 1 else {}),
                         "available": days[release] if release < len(days) else None,
-                        "units": str(qty),
+                        "units": str(requested),
                         "fee": money(fee),
                     }
                 )
@@ -346,6 +352,7 @@ def experiment(
                 refused = restriction
                 pending = (i + delay, qty, reason)
                 action = (action + " " + reason + "申请").strip()
+        mark_scale = D(marks[day]["share_scale"]) if lot_nav and marks and day in marks else D(1)
         history.append(
             {
                 "day": day,
@@ -353,7 +360,7 @@ def experiment(
                 "cash": money(cash),
                 "reserved": money(reserved),
                 "receivable": money(sum(receivable.values(), D(0))),
-                "units": str(units),
+                "units": str(units * mark_scale),
                 "equity": money(wealth),
                 "trade": money(value),
             }
@@ -370,7 +377,7 @@ def experiment(
         if decisions is not None:
             first_missing = next((n for n, d in enumerate(after) if d not in path), len(after))
             after = after[:first_missing]
-        qty = D(order["units"])
+        qty = D(order["entry_units"] if "entry_units" in order else order["units"])
         net = D(order["net"])
         order["wrong_20"] = (
             D(money(D(path[after[-1]]["price"]) * qty)) > net if len(after) == 21 else None

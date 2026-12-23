@@ -20,7 +20,7 @@ import httpx
 from investor_core.personal_advice import version_key
 from investor_core.personal_brief import load
 from investor_core.satellite_journal import open_book
-from investor_core.shadow_forward import check_payload
+from investor_core.shadow_archive import validate_file
 
 LOST = "研究断档或版本校验失败, 禁止重开账户"
 CONFLICT = "研究版本冲突, 请重新读取"
@@ -163,55 +163,6 @@ def validate(root: Path) -> str:
     return str(initial["account"])
 
 
-def check_public(value: object) -> None:
-    """Reject historical personal inputs and derived facts, even inside raw JSON strings."""
-    if isinstance(value, dict):
-        for key, item in value.items():
-            name = re.sub("[^a-z]", "", key.lower())
-            if item and (
-                name
-                in {
-                    "context",
-                    "held",
-                    "heldproxy",
-                    "heldoverlap",
-                    "baskets",
-                    "watch",
-                    "priceimpact",
-                    "valuecny",
-                    "corealerts",
-                    "usespersonal",
-                    "sample",
-                    "private",
-                    "portfolio",
-                    "personal",
-                    "researchpairs",
-                    "suitability",
-                    "accountnumber",
-                    "brokeraccount",
-                    "transactions",
-                    "realorders",
-                }
-                or name.startswith(("personal", "private", "portfolio", "broker"))
-                or (
-                    key != "incomplete same-quarter holdings"
-                    and name.endswith(("holdings", "holding", "watchlist"))
-                )
-            ):
-                raise ValueError("含未获准外传的个人资料")
-            check_public(item)
-    elif isinstance(value, list):
-        for item in value:
-            check_public(item)
-    elif isinstance(value, str) and value.lstrip().startswith(("{", "[")):
-        try:
-            nested = json.loads(value)
-        except ValueError:
-            raise ValueError("嵌套归档内容无法核实") from None
-        check_payload(nested)
-        check_public(nested)
-
-
 def pack(root: Path, *, public_only: bool = False) -> bytes:
     account = validate(root)
     files = {}
@@ -227,25 +178,8 @@ def pack(root: Path, *, public_only: bool = False) -> bytes:
             if not FILE.fullmatch(name):
                 raise ValueError("研究目录包含未批准文件")
             files[name] = path.read_text(encoding="utf-8")
-            if public_only:
-                item = json.loads(files[name])
-                if name == "book/initial.json" and item.get("mode") != "PUBLIC":
-                    raise ValueError("仅允许迁移公开研究")
-                if name.startswith("book/cache/") and (
-                    set(item) != {"source", "raw"}
-                    or urlsplit(item["source"]["url"]).hostname
-                    not in {
-                        "fundf10.eastmoney.com",
-                        "fund.eastmoney.com",
-                        "quotes.sina.cn",
-                        "q.stock.sohu.com",
-                        "push2his.eastmoney.com",
-                        "web.ifzq.gtimg.cn",
-                    }
-                ):
-                    raise ValueError("非公开研究缓存")
-                check_payload(item)
-                check_public(item)
+            if public_only and not validate_file(name, files[name]):
+                del files[name]
     payload = json.dumps(
         {"schema": 1, "account": account, "files": files}, sort_keys=True, ensure_ascii=False
     ).encode()

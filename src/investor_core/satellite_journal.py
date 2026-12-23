@@ -168,15 +168,21 @@ def continuous_nav(state: Json, code: str, path: Json, start: str) -> None:
         ):
             history[day] = row
     factor = D(1)
+    reinvest: Json = {}
     for day, row in sorted(history.items()):
         nav = D(str(row["unit_nav"]))
-        factor *= 1 + D(str(row["distribution"])) / nav
-        price = str(nav * factor)
+        cash = D(str(row["distribution"]))
+        if cash:
+            ratio = 1 + cash / nav
+            factor *= ratio
+            reinvest[day] = str(ratio)
+        # Every immutable fill carries the ex-date factors known at that receipt.
+        updated = {**row, "price": str(nav * factor), "reinvest": reinvest.copy()}
         # Revalue later marks on correction. Never amend a fill or an earlier decision view.
         if day in path:
-            path[day] = {**row, "price": price}
+            path[day] = updated
         elif day in marks:
-            marks[day] = {**row, "price": price}
+            marks[day] = updated
 
 
 def ingest(state: Json, raw: Json, radar: Json, cut: datetime, timely: bool) -> None:
