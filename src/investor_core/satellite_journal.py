@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal as D
 from pathlib import Path
 from uuid import uuid4
@@ -21,6 +21,7 @@ from investor_core.satellite_radar import (
     price_only,
     sense,
 )
+from investor_core.satellite_replay import channel_at
 from investor_core.satellite_sources import REFERENCE, Feed
 from investor_core.satellite_value import report
 
@@ -142,16 +143,31 @@ def ingest(state: Json, raw: Json, radar: Json, cut: datetime, timely: bool) -> 
     extra = [d for d in sessions if d > days[-1]]
     if extra and days[-1] not in sessions and sessions[0] > days[-1]:
         raise ValueError("研究断档, 需补入覆盖上次端点的参照日历")
-    # Only the reference can confirm a session. A domestic quote without
-    # its reference is evidence of a possible hole, not a trading day.
+    # A weekday without *any* quotes still needs evidence of closure.
+    # Only the unverified suffix may gain sessions. Older journals may have
+    # settled orders past an undetected hole: keep their calendar immutable.
     holidays = state.setdefault("holidays", [])
     holidays[:] = sorted(set(holidays).union(raw.get("holidays", [])))
-    days[:] = sorted(set(days).union(d for d in sessions if d >= days[0] and d not in holidays))
-    possible = set(state.get("calendar_gaps", []))
-    for points in radar["paths"].values():
-        possible.update(d for d in points if days[0] <= d <= days[-1])
-    state["calendar_gaps"] = sorted(
-        d for d in possible.difference(days, holidays) if date.fromisoformat(d).weekday() < 5
+    pending = state.get("calendar_gaps", [])
+    locked = pending[0] if pending else days[-1]
+    additions = {d for d in sessions if d >= locked and d not in holidays}
+    days[:] = sorted(set(days) | additions)
+    missing = set()
+    cursor = date.fromisoformat(days[0])
+    end = date.fromisoformat(days[-1])
+    while cursor < end:
+        if cursor.weekday() < 5:
+            missing.add(str(cursor))
+        cursor += timedelta(days=1)
+    missing.difference_update(days, holidays)
+    state["calendar_gaps"] = sorted(d for d in missing if d >= locked)
+    state["calendar_conflicts"] = sorted(
+        {d for d in missing if d < locked}
+        | set(days).intersection(holidays)
+        | set(state.get("calendar_conflicts", [])).intersection(
+            holidays, state["marks"].get(REFERENCE, {})
+        )
+        | {d for d in sessions if days[0] <= d <= locked and d in holidays}
     )
     if raw["mode"] == "PUBLIC":
         watch = state.setdefault("public_watch", {})
@@ -187,6 +203,7 @@ def ingest(state: Json, raw: Json, radar: Json, cut: datetime, timely: bool) -> 
             and today in path
             and today not in state["decisions"]
             and not state["calendar_gaps"]
+            and not state["calendar_conflicts"]
             and basis == "TOTAL_RETURN"
         ):
             state["decision_days"].setdefault(code, []).append(today)
@@ -201,7 +218,11 @@ def ingest(state: Json, raw: Json, radar: Json, cut: datetime, timely: bool) -> 
             t = f.get("terms")
             if t and not at_cut(t, cut):
                 continue
-            state["channels"].setdefault(f["code"], {})[today] = t
+            changes = state["channels"].setdefault(f["code"], {})
+            changes[today] = t
+            # Preserve the received packet verbatim in snapshots, but record
+            # the effective version in the decision journal.
+            changes[today] = channel_at(changes, today, {})
         # The first close owns the exit decision. A later correction may
         # change valuations and future decisions, never this information set.
         for code in {s["code"] for s in state["signals"]}:
@@ -230,7 +251,11 @@ def decide(state: Json, brief: Json, radar: Json, today: str, ref: str) -> Json:
                     "fund": f,
                     "modes": r["signals"],
                     "blocked": found["tools"][code]["blocked"]
-                    or ("参照日历冲突" if state.get("calendar_gaps") else None),
+                    or (
+                        "参照日历冲突"
+                        if state.get("calendar_gaps") or state.get("calendar_conflicts")
+                        else None
+                    ),
                     "allocation": {},
                     "start_price": radar["paths"][code][today]["price"],
                     "basis": r,
@@ -302,7 +327,17 @@ def run(
     packet = {"raw": raw, "context": portfolio, "cutoff": cut.isoformat()}
     key = version_key(packet)
     radar = sense(raw, cut)
-    brief = observation(raw, cut, portfolio, replay=False)
+    # Admission and execution must agree on a recaptured stale channel.
+    # Resolve a copy only; the immutable packet retains the source terms.
+    funds = []
+    for fund in raw.get("funds", []):
+        terms = fund.get("terms")
+        changes = state.get("channels", {}).get(fund["code"], {})
+        if changes and terms and terms.get("known_at") and at_cut(terms, cut):
+            effective = channel_at({**changes, today: terms}, today, {})
+            fund = {**fund, "terms": effective}
+        funds.append(fund)
+    brief = observation({**raw, "funds": funds}, cut, portfolio, replay=False)
     brief["held"] = portfolio.get("held", [])
     valuation = radar["sessions"][-1] if radar["sessions"] else None
     closed = cut.weekday() >= 5 or today in raw.get("holidays", [])
@@ -358,6 +393,7 @@ def run(
     digest = version_key(
         {
             "today": today,
+            "evidence_schema": "S03-R2",
             "status": status,
             "portfolio": portfolio,
             "holidays": raw.get("holidays", []),
@@ -426,6 +462,7 @@ def run(
         "brief": brief,
         "projection": account,
         "calendar_gaps": state.get("calendar_gaps", []),
+        "calendar_conflicts": state.get("calendar_conflicts", []),
         "basis_gaps": {
             c: [d for d, p in marks.items() if p.get("basis", "TOTAL_RETURN") != "TOTAL_RETURN"]
             for c, marks in state["marks"].items()

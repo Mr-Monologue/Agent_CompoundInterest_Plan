@@ -6,7 +6,7 @@ from decimal import Decimal as D
 
 from investor_core.personal_brief import Json, money
 from investor_core.satellite_radar import RULES, gate, lag
-from investor_core.satellite_replay import CAPITAL, HORIZON, STAKE, experiment, summary
+from investor_core.satellite_replay import CAPITAL, HORIZON, STAKE, channel_at, experiment, summary
 
 POLICY: Json = {
     "version": "S03.1",
@@ -23,8 +23,7 @@ POLICY: Json = {
 
 def terms_on(state: Json, code: str, day: str, default: Json) -> Json:
     changes = state["channels"].get(code, {})
-    known = [d for d in changes if d <= day]
-    return changes[max(known)] if known else default
+    return channel_at(changes, day, default)
 
 
 def same_terms(first: Json, second: Json) -> bool:
@@ -258,6 +257,10 @@ def curve(state: Json, trials: list[Json], style: str) -> list[Json]:
             if r.get("missing")
             else money(sum(D(r[k]) for k in ("cash", "reserved", "receivable", "market")))
         )
+    if state.get("calendar_conflicts"):
+        # Keep the posted settlement in the ledger, but quarantine spending
+        # until the conflicting calendar can be reconciled.
+        rows[state["days"][-1]]["spendable"] = "0.00"
     return list(rows.values())
 
 
@@ -266,7 +269,7 @@ def allocate(state: Json, trials: list[Json], style: str) -> None:
     if not available:
         return
     opening = curve(state, trials, style)[-1]
-    cash = D(opening["cash"])
+    cash = D(opening["spendable"] if "spendable" in opening else opening["cash"])
     ranks = state["policy"]["priority"]
     groups: dict[int, list[Json]] = {}
     for s in available:

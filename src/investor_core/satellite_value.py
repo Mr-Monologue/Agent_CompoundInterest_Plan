@@ -253,6 +253,12 @@ def report(result: Json, state: Json) -> None:
         )
         daily.append(message)
         week.append(message)
+    if result["calendar_conflicts"]:
+        message = "已锁定交易与日历冲突, 保留原交易链, 暂停再投入, 待核实 " + "、".join(
+            result["calendar_conflicts"]
+        )
+        daily.append(message)
+        week.append(message)
     if result["basis_gaps"]:
         message = "价格口径不可比, 仅保留价格观察, 受影响净额与差额未知。涉及 " + "、".join(
             result["basis_gaps"]
@@ -290,7 +296,7 @@ def report(result: Json, state: Json) -> None:
                         f"{NAMES[name]} 期末 {r['equity']} 元, 周收益 {r['return_pct']}%, "
                         f"回撤 {r['drawdown_pct'] or '未知'}%, "
                         f"费用 {r['period_fees']} 元, 仓位 {r['invested_pct']}%, "
-                        f"可用 {r['cash']} 元, 预留及应收 {r['occupied']} 元。"
+                        f"可用 {r.get('spendable', r['cash'])} 元, 预留及应收 {r['occupied']} 元。"
                     )
     notes = cases(account, monday, today)
     result["weekly_cases"] = notes
