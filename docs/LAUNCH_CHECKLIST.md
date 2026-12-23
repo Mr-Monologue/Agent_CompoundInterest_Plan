@@ -2517,3 +2517,32 @@ Owner 已批准 S03 工程结项（最终独立复验见上）及 S04-A 至 E。
 **7. 影响**　仅工程代码、测试、清单及仓库外隔离研究副本。冻结规则未调整，未提交私人资料、凭据或数据库，未执行实盘策略、预算、批准、交易、持仓、计划、真实账本及生产周报写入。未采购、扩权、发布、部署、晋级或启动调度。PR #241 仍开放，未修改。
 
 **8. 下一步及授权**　以 develop 5684fcd 和本节申请独立工程验收。合并后仅在 feature 追加本报告。停止于此，不自行结项、部署或启动 S05。
+
+<a id="s04-r1"></a>
+
+#### 阶段名称：Task S04-R1 独立工程验收限定整改｜阶段状态：待验收
+
+**1. 结论**　四项独审反例均已复现并通过工程自验，源码已合并，申请独立复验。无需传递个人资料或密钥。
+
+**2. 原定范围**　开工核实 develop 5684fcd、feature 14a3135。按 Owner 授权仅修复分红连续性、外传隐私、尾索引和前瞻准入。先写测试，原代码首批 17 项中 14 项失败，随后补充对照及中断、漏日边界。未变更模型和参数。
+
+**3. 逐项验收**　以下反例及正向对照见 [新增专项](../tests/test_satellite_s04_r1.py)。
+
+|验收项|结果|实际验证环境和数据|证据位置|剩余问题|
+|---|---|---|---|---|
+|R1-01 分红复权|通过|隔离时钟、合成净值，1000 元按 100 买入，分红 10 后净值 90，另测再分红 9。原滚动结果 9899.10、9809.19 元，修复后与完整历史均为 9999.00 元，移动止盈和分批兑现均 9998.00 元，7 月 29 日四周评价不随 21 日裁窗漂移。首笔分红订正为 11 后定投评价重算为 10008.99 元，保留前版|test_dividend_windows_and_correction，satellite_journal.continuous_nav|仅模拟效果|
+|R1-02 隐私|通过|原入口模拟 PUT 从 1 次降至 0 次。虚构持仓、历史快照、记录、报告、嵌套缓存均被阻断，合规公开对照 1 次模拟 PUT。原 S03 公开副本仅本地执行外传准入打包|test_seed_entry_privacy，shadow_store.pack|未向真实服务写入|
+|R1-03 尾索引|通过|两日仅删除第二索引或插入独立分叉，打开和打包均阻断。首笔报告后及记录后中断可恢复，重复读取不重复开户|test_no_rollback_or_unindexed_fork、test_pending_after_record_before_index_survives 及原 pending 专项|限隔离目录和后端|
+|R1-04 收盘证据|通过|18 时采集，10:01、14:59:59 拒绝，15:00、15:30 在其余证据有效时通过。未完成行情及上交所休市反例拒绝|test_close_evidence、test_unfinished_close、test_closed_market_cannot_be_overridden_by_capture_time|仍依赖获准来源与日历证明|
+|R1-04 单工具阻断|通过|非定投日停申仍保留 5 个有效样本日。定投日停申、缺收盘证据或漏查不倒填，缺计价时定投权益及相关差额未知，卫星结果保留|test_suspension_not_lost、test_no_retroactive_regular_order、test_missing_instrument_does_not_erase_market|样本不计真实前瞻|
+|真实跨云会话、Wind、四周前瞻|未验证|本次仅隔离验证，真实有效 0 日|上文 S04 接续约定|外部条件未变|
+
+**4. 可用入口**　云端开发检出执行 `pytest tests/test_satellite*.py`，原 145 项与新增 22 项共 167 项通过。沿用 research-brief 入口，无生产变更。
+
+**5. 交付状态**　方案批准、限定实现、测试自审、源码合并已完成。最终候选本地全库一次 1078 过 14 跳。[CI 日志](https://github.com/Mr-Monologue/Agent_CompoundInterest_Plan/actions/runs/51303588779) Ubuntu 1079 过 13 跳，Windows 1083 过 9 跳，各 2 警告。Ruff、mypy（142 文件）、Windows PowerShell 解析通过。[PR #252](https://github.com/Mr-Monologue/Agent_CompoundInterest_Plan/pull/252) 候选 a183393、测试合并 978ca22、develop 1c8f236 的树均为 8ea08f565d668daf3730bdd9bd17fba8a717851f，文件差异为空。版本发布、本机部署、生产验收不适用。
+
+**6. 未完成事项**　等待 Owner 独立复验。私人材料缺失和平台限定跳过项未验证。真实存储、数据授权与长期观察仍按 S04 原约定单验。
+
+**7. 影响**　未调整 S02.1、S03.1、实盘策略、预算、账本、持仓、计划或批准状态。未上传个人资料、数据库和真实凭据，未交易、采购、扩权、部署、调度、发布或晋级。生产现状 UNKNOWN。PR #241 保持开放，未修改。
+
+**8. 恢复点**　以 develop 1c8f236 及本节申请四项独立复验。合并后仅在 feature 原清单末尾追加本记录。停止开发，不自行结项或启动 S05。
