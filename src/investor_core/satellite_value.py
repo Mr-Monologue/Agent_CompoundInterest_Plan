@@ -356,7 +356,7 @@ def report(result: Json, state: Json) -> None:
             + (stat["double_pct"] + "%" if stat["n"] else "未知")
             + "。"
         )
-    if not state["policy"]["dca"]:
+    if not state["policy"]["dca"] and not state.get("admitted_plan"):
         week.append("缺少首日可核实的定投计划, 对应差额未知。")
     if not account or not days or days[-1] < monday:
         week.append("本周无共同估值端点, 两项差额未知。")

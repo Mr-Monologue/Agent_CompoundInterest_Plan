@@ -24,6 +24,8 @@ from investor_core.satellite_radar import (
 from investor_core.satellite_replay import channel_at
 from investor_core.satellite_sources import REFERENCE, Feed
 from investor_core.satellite_value import report
+from investor_core.shadow_forward import admit, four_weeks, verified
+from investor_core.shadow_quality import supplement
 
 DAILY = "今天市场有什么变化,有没有新机会,昨天的判断怎么样"
 WEEK = "这周发现了什么、做对和做错了什么、相对不操作和定投差多少钱、下周最值得核查什么"
@@ -81,7 +83,7 @@ def open_book(root: Path) -> tuple[Json, Json]:
         result = value["result"]
         if result["sequence"] != len(commits) or result["mode"] != initial["mode"]:
             raise ValueError("研究断档, 索引与账户不符")
-        stored = root / "reports" / Path(result["record"]).name
+        stored = root / "reports" / Path(result["record"].replace(chr(92), "/")).name
         if save_once(stored, result) != result:
             raise ValueError("研究断档, 报告被修改")
         evidence = load(root / "snapshots" / (value["result"]["evidence_id"] + ".json"))
@@ -105,6 +107,7 @@ def publish(root: Path, state: Json, result: Json) -> None:
 def live(root: Path, state: Json, end: date) -> Json:
     feed = Feed(root)
     raw = feed.market(end)
+    supplement(feed, raw, end)
     radar = sense(raw, datetime.now(LOCAL))
     if radar["leaders"]:
         feed.discover(raw, [r["code"] for r in radar["leaders"]], end)
@@ -303,6 +306,10 @@ def run(
     quotes: Path | None = None,
     personal: Path | None = None,
     weekly: bool = False,
+    *,
+    approved_packet: Json | None = None,
+    portable: bool = False,
+    restored_account: str | None = None,
 ) -> Json:
     root = root.resolve()
     state, previous = open_book(root)
@@ -316,7 +323,26 @@ def run(
         raise ValueError("请保持原账户持仓输入类型")
     if not quotes and end != datetime.now(LOCAL).date():
         raise ValueError("不能补造往日公开判断")
-    raw = load(quotes) if quotes else live(root, state, end)
+    if not quotes and not previous and not (root / "initial.json").is_file():
+        raise ValueError("研究断档, 不能自动重开公开账户")
+    if approved_packet is not None and (
+        quotes
+        or not previous
+        or previous["mode"] != "PUBLIC"
+        or not portable
+        or restored_account != state["account"]
+    ):
+        raise ValueError("准入只适用于已恢复的真实账户")
+    if state.get("admitted_plan") and approved_packet is None:
+        raise ValueError("已准入账户缺少当日受保护数据, 暂停推进")
+    plan = admit(approved_packet, datetime.now(LOCAL)) if approved_packet is not None else None
+    raw = (
+        approved_packet
+        if approved_packet is not None
+        else load(quotes)
+        if quotes
+        else live(root, state, end)
+    )
     cut = min(clock(raw["captured_at"]), datetime.combine(end, time.max, LOCAL))
     today = str(cut.date())
     mode = ("PUBLIC_REPLAY" if quotes else "PUBLIC") if raw["mode"] == "PUBLIC" else raw["mode"]
@@ -345,7 +371,15 @@ def run(
             effective = channel_at({**changes, today: terms}, today, {})
             fund = {**fund, "terms": effective}
         funds.append(fund)
-    brief = observation({**raw, "funds": funds}, cut, portfolio, replay=False)
+    if plan:
+        prior = state.get("admitted_plan")
+        if prior and any(prior[k] != plan[k] for k in ("code", "dates", "amount", "known_at")):
+            raise ValueError("既有定投约定不可更换")
+        if not prior and today not in state["decisions"]:
+            state["admitted_plan"] = {**plan, "start": today}
+    brief = observation(
+        {**raw, "funds": funds}, cut, portfolio, replay=False, approved_feed=bool(plan)
+    )
     brief["held"] = portfolio.get("held", [])
     valuation = radar["sessions"][-1] if radar["sessions"] else None
     closed = cut.weekday() >= 5 or today in raw.get("holidays", [])
@@ -429,6 +463,12 @@ def run(
     save_once(root / "snapshots" / (key + ".json"), packet)
     current = state["decisions"].get(today)
     ingest(state, raw, radar, cut, timely)
+    if (
+        plan
+        and not state.get("verified")
+        and (state["calendar_gaps"] or state["calendar_conflicts"])
+    ):
+        raise ValueError("首个真实前瞻日存在未核实日历, 未计入")
     proposal = decide(state, brief, radar, today, key) if timely else None
     if proposal and not current:
         state["decisions"][today] = proposal
@@ -484,12 +524,26 @@ def run(
         },
         "original": state["decisions"].get(today),
         "revision": proposal if current else None,
-        "profile": "仅本地索引, 跨会话持久性未验证",
+        "profile": "私有存储已恢复, 仅计准入日" if plan else "仅本地索引, 跨会话持久性未验证",
         "personal_execution": None,
     }
     report(result, state)
-    result["record"] = str(root / "reports" / (version_key(result) + ".json"))
-    save_once(Path(result["record"]), result)
+    verified(state, result, current is None and bool(proposal), bool(plan))
+    if state.get("verified"):
+        valid = sorted(state["verified"])
+        result["forward"].update(
+            verified_start=valid[0],
+            verified_days=len(valid),
+            evidence=state["verified"],
+            reason="仅计受保护数据源准入后的按时首判",
+            four_weeks=four_weeks(state, result),
+        )
+        result["profile"] = "私有存储已恢复, 仅计准入日"
+    if portable:
+        result["snapshot"] = f"shadow://snapshots/{key}.json"
+    name = version_key(result) + ".json"
+    result["record"] = "shadow://reports/" + name if portable else str(root / "reports" / name)
+    save_once(root / "reports" / name, result)
     publish(root, state, result)
     if not previous:
         (root.parent / ("." + root.name + "-s03-index") / "pending").unlink(missing_ok=True)
