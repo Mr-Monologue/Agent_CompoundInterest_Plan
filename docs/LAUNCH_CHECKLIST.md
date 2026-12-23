@@ -2485,3 +2485,35 @@ Owner 已批准 S03 工程结项（最终独立复验见上）及 S04-A 至 E。
 - INVESTOR_SHADOW_FEED 指向环境自动提供的获准归档规范数据，沿用 satellite_journal 格式。须有当日收盘可知证据、事前定投约定、明确总回报或逐日含分红的净值、披露及渠道、完整成交额及 admission 来源、时点、实时与存储许可、核验声明和空冲突表。宿主须保证真实性。用 `investor-assistant research-brief --question '今天市场有什么变化？'` 等前四问接续，后三问只回读最近报告，日期以报告为准。已准入账户缺数据暂停。首判按日去重，缺日不补；28 自然日覆盖不全不判胜负。
 - 官方核查见 [Wind Alice 市场](https://market.windalice.com/#/home)、[Alice](https://windalice.wind.com.cn/) 与 [万得](https://www.wind.com.cn/portal/zh/Home/index.html)。可确认平台提供 MCP/API，未能从公开页核实本账户实际工具及鉴权、数据范围、点数折价、费用上限与缓存权。禁止猜测或试扣。shadow_wind.Wind 默认模拟，真实适配须宿主已鉴权、绑定 INVESTOR_WIND_READ_TOOL 只读工具、INVESTOR_WIND_LICENSE 只读声明 read-only、共享持久原子计量库与核准的调用及分额度。宿主规范化 structuredContent.rows 和可核实的 cost_fen；上界未知禁发，回执缺失按上界占用、费用未知。仅许可后开启内存缓存。用 Wind.check 对照 shadow_quality.public_checks 的 public 结果，仅发固定代码与起止日，不回写历史。
 - 交易日依据[上交所 2026 休市公告](https://www.sse.com.cn/disclosure/dealinstruc/closed/c/c_20251222_10802510.shtml)，不外推其他市场和年份。指数参见[中证 A500 编制方案](https://oss-ch.csindex.com.cn/static/html/csindex/public/uploads/indices/detail/files/zh_CN/000510_Index_Methodology_cn.pdf)。来源同日同口径按可知时间比较，价格、净值与总回报分开，单源警告、冲突降级。
+
+#### 阶段名称：Task S04 云端持续运行、金融数据接入与真实前瞻验证｜阶段状态：待验收
+
+**1. 结论**　工程实现已合并，申请独立工程验收。真实跨云会话、Wind 实连、四周投资价值均未验证。当前不需要传文件、提供明文密钥或采购。
+
+**2. 原定范围**　按 Owner 上述授权仅 S04-A 至 E，按需计算与私有接续优先，真实条件缺失时验证适配器及隔离后端。工程合并核树后即停止，无范围变更。
+
+**3. 逐项验收**
+
+|验收项|结果|实际验证环境和数据|证据位置|剩余问题|
+|---|---|---|---|---|
+|A 账户接续与故障|通过|云端 SQLite，原 S03 公开研究副本及合成账户，独立进程、不同目录，模拟 HTTPS 条件写入、并发、篡改、丢失、待完成事务、丢回执重读|tests/test_satellite_s04_store.py，shadow_store.py|整包按版本保存，尚无真实对象服务验证|
+|A 两个独立云会话恢复|未验证|仅同一云会话|上文接续约定|缺授权私有存储与第二会话|
+|B 只读适配和调用控制|通过|模拟响应和隔离 MCP，默认不缓存，CI 拒绝外调，测试去重、增量、限次重试、凭据隔离、三层限额及未知费用|tests/test_satellite_s04_data.py，shadow_wind.py|实接需要受保护宿主及共享计量|
+|B Wind 真实接入|未验证|仅核对公开说明，真实调用 0 次|上文官方入口|产品、接口、鉴权、费用、数据与缓存许可待核|
+|C 四路径、去重、漏日和准入|通过|隔离时钟及受控样本，四条各 10000 元，定投事前锁定，缺口不补，20/60 日延续跟踪|shadow_forward.py，satellite_journal.py，新增数据测试|自审复现并修正认证字段夹带及四周尾日缺失误判|
+|C 四周真实前瞻|未验证|有效 0 日|forward.verified_days|需先满足独立接续和数据准入|
+|D 数据质量检查|通过|2026-12-23 15:19 上海时间抽查 11 个标的，沪深300、A500、银行、红利最新至当日，半导体至 22 日；040046 净值至 21 日，其余五只至 22 日。单源警告，异日不互证，冲突降级另用样本验证|shadow_quality.public_checks、compare、supplement，新增数据测试|真实分红、渠道资格、完整披露和第二来源互证未齐|
+|D 全量真实数据准入|未验证|仅公开报价、成交额、净值及上交所休市证明|上文抽查及公告|不能据此作实际交易推断|
+|E 七问|通过|七问逐一跨进程检查，公开副本回读日问及周问，未核个人持仓不确认未持有|shadow_daily.QUESTIONS，test_seven_questions_separate_processes|仅云端开发环境|
+|工程回归与交付|通过|Python 3.11 原 122 项专项保留，新增 23 项通过。全库一次及 CI 见下|[PR #251](https://github.com/Mr-Monologue/Agent_CompoundInterest_Plan/pull/251)|跳过项未验证|
+|发布和生产部署|不适用|本轮明确禁止|阶段授权|生产现状 UNKNOWN|
+
+**4. 实际入口**　云端隔离存储执行 `investor-assistant research-brief --question '昨天的判断怎么样了？'`。12 月 22 日原账户接续到 23 日，15:24 首判，两次补数未改首判。15:29 报价及成交额窗口均为 12/12，仍有 5 项取数缺口。银行、红利、半导体价格分别变动 +1.33%、+0.87%、−2.74%，未扣费，不能推断可成交。无新入场，两种退出路径相对现金均 0 元，定投缺有效约定，差额未知。未提供生产新入口。
+
+**5. 交付状态**　方案批准、代码实现、工程测试与自审、源码合并已完成，独立验收未完成。候选 e4ec87e、测试合并 21fe2ab、develop 5684fcd 的树均为 1d60e2c747720e04df113c59c92bb039eb730e98，文件差异为空。本地 1056 过 14 跳，[CI 原日志](https://github.com/Mr-Monologue/Agent_CompoundInterest_Plan/actions/runs/51277364115) Ubuntu 1057 过 13 跳，Windows 1061 过 9 跳，各 2 警告。Ruff、mypy（142 文件）及 Windows PowerShell 解析通过。版本发布、本机部署、生产验收不适用。
+
+**6. 未完成事项**　阶段内等待独立工程验收。外部条件由存储和数据服务管理方核定，按上文最小依赖验证真实恢复及 Wind，禁止以模拟通过替代。私人材料缺失及平台相关跳过不计通过。后置四周由获准会话按请求积累，首个按时、获准、可回读判断起算，未到期继续跟踪。
+
+**7. 影响**　仅工程代码、测试、清单及仓库外隔离研究副本。冻结规则未调整，未提交私人资料、凭据或数据库，未执行实盘策略、预算、批准、交易、持仓、计划、真实账本及生产周报写入。未采购、扩权、发布、部署、晋级或启动调度。PR #241 仍开放，未修改。
+
+**8. 下一步及授权**　以 develop 5684fcd 和本节申请独立工程验收。合并后仅在 feature 追加本报告。停止于此，不自行结项、部署或启动 S05。
