@@ -373,3 +373,145 @@ def test_pre_settlement_snapshot_is_stale(monkeypatch, tmp_path):
     reopened.observe_gift(0, now, expiry)
     with pytest.raises(ValueError):
         reopened.reserve("price", 1, live=True)
+
+
+def sample_daily():
+    return {
+        "data": {
+            "columns": [
+                {"name": name, "type": "string"}
+                for name in (
+                    "TIME",
+                    "OPEN",
+                    "MATCH",
+                    "HIGH",
+                    "LOW",
+                    "TURNOVER",
+                    "VOLUME",
+                    "AVPRICE",
+                )
+            ],
+            "rows": [
+                ["2025-07-01 00:00:00.000", "1.1", "1.2", "1.3", "1.0", "1150", "1000", "1.15"]
+            ],
+            "unit": {"TURNOVER": "元"},
+        },
+        "error": None,
+    }
+
+
+def run_daily(ledger, isolated, data):
+    from datetime import date
+
+    def reply(request):
+        body = json.loads(request.content)
+        assert body["params"]["name"] == "get_fund_kline"
+        return httpx.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "result": {"content": [{"type": "text", "text": json.dumps(data)}]},
+            },
+        )
+
+    calls = isolated(reply)
+    public = [
+        dict(
+            code="512800",
+            day="2025-07-01",
+            source="sohu",
+            field=k,
+            basis=b,
+            value=v,
+            known_at="2025-07-01T16:00:00+08:00",
+        )
+        for k, b, v in [("close", "ETF_PRICE_ONLY", "1.20"), ("amount", "CNY", "1151")]
+    ]
+    report = alice.check_etf_day(ledger, date(2025, 7, 1), public, verified_bound=2)
+    assert len(calls) == 1
+    assert ledger.status()["pending"] == 1
+    return report
+
+
+@pytest.mark.parametrize("unit", ["元", "万元", None])
+def test_daily_compare(ledger, isolated, unit):
+    data = sample_daily()
+    data["data"]["unit"] = {"TURNOVER": unit}
+    data["extra"] = "irrelevant-text"
+    report = run_daily(ledger, isolated, data)
+    assert "irrelevant-text" not in json.dumps(report)
+    assert report["close"] == "1.2"
+    checks = {item["field"]: item["status"] for item in report["checks"]}
+    assert checks["close"] == "一致"
+    if unit == "元":
+        assert checks["amount"] == "冲突"
+        assert report["amount_cny"] == "1150"
+    else:
+        assert checks["amount"] == "单源警告"
+        assert report["amount_cny"] is None
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "date",
+        "duplicate",
+        "width",
+        "multiple",
+        "code",
+        "price",
+        "amount",
+        "volume",
+        "average",
+        "error",
+        "bool",
+        "missing",
+    ],
+)
+def test_daily_reject(ledger, isolated, bad):
+    data = sample_daily()
+    table = data["data"]
+    row = table["rows"][0]
+    if bad == "date":
+        row[0] = "2025-06-30"
+    elif bad == "duplicate":
+        table["columns"][1]["name"] = "MATCH"
+    elif bad == "width":
+        row.pop()
+    elif bad == "multiple":
+        table["rows"].append(row)
+    elif bad == "code":
+        table["columns"].append({"name": "WINDCODE", "type": "string"})
+        row.append("510880.SH")
+    elif bad == "price":
+        row[2] = "1.5"
+    elif bad == "amount":
+        row[5] = "NaN"
+    elif bad == "volume":
+        row[6] = "0"
+    elif bad == "average":
+        row[7] = "1.18"
+    elif bad == "error":
+        data["error"] = "provider error"
+    elif bad == "bool":
+        row[2] = True
+    else:
+        table["columns"][2]["name"] = "PRE_CLOSE"
+    with pytest.raises(ValueError):
+        run_daily(ledger, isolated, data)
+    assert ledger.status()["pending"] == 1
+
+
+def test_daily_contradictory_unit(ledger, isolated):
+    data = sample_daily()
+    data["unit"] = {"TURNOVER": "万元"}
+    report = run_daily(ledger, isolated, data)
+    assert report["amount_cny"] is None
+
+
+def test_daily_wrong_table_code(ledger, isolated):
+    data = sample_daily()
+    data["data"]["windCode"] = "510880.SH"
+    with pytest.raises(ValueError):
+        run_daily(ledger, isolated, data)
