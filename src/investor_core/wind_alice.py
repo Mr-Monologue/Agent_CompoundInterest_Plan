@@ -9,7 +9,7 @@ import sqlite3
 import uuid
 from collections.abc import Iterator
 from contextlib import closing
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 import httpx
@@ -18,6 +18,8 @@ from investor_core.personal_brief import Json
 from investor_core.personal_discovery import LOCAL
 
 ENDPOINT = "https://mcp.windalice.com/vserver_wind_tools/mcp/"
+FUND_ENDPOINT = "https://mcp.windalice.com/vserver_fund_data/mcp/"
+FUND_READS = {"etf_daily": "get_fund_kline", "unit_nav": "get_fund_performance"}
 QUESTIONS = {
     "etf": "银行ETF 512800.SH 最近已收盘交易日的收盘价和成交额, 含日期、币种及单位",
     "nav": "公募基金 001532 最近已披露的单位净值和净值日期",
@@ -80,8 +82,20 @@ class Points:
                 spent=None if pending else actual,
             )
 
+    def pending(self) -> Json | None:
+        """Only expose the reservation metadata needed to match a billing receipt."""
+        with closing(sqlite3.connect(self.uri, uri=True)) as db:
+            db.row_factory = sqlite3.Row
+            rows = db.execute(
+                "SELECT id, probe AS operation, started, reserved, ok FROM attempts "
+                "WHERE actual IS NULL"
+            ).fetchall()
+            if len(rows) > 1:
+                raise ValueError("积分账本异常")
+            return dict(rows[0]) if rows else None
+
     def reserve(self, probe: str, bound: int | None) -> str:
-        if probe not in (*QUESTIONS, "price") or type(bound) is not int or bound <= 0:
+        if probe not in (*QUESTIONS, *FUND_READS, "price") or type(bound) is not int or bound <= 0:
             raise ValueError("未核实工具或单次积分上限")
         with closing(sqlite3.connect(self.uri, uri=True)) as db, db:
             db.execute("BEGIN IMMEDIATE")
@@ -183,12 +197,14 @@ def _credential() -> str:
 def _request(payload: Json, key: str) -> Json:
     # Preserve the host's HTTPS proxy for domain-limited Vault substitution.
     identifier = payload["id"]
+    # Only the two documented native reads use the domain endpoint.
+    native = payload["params"].get("name") in FUND_READS.values()
     try:
         with (
             httpx.Client(follow_redirects=False, timeout=15) as client,
             client.stream(
                 "POST",
-                ENDPOINT,
+                FUND_ENDPOINT if native else ENDPOINT,
                 json=payload,
                 headers={
                     "Authorization": f"Bearer {key}",
@@ -219,7 +235,9 @@ def capabilities() -> dict[str, bool]:
     }
 
 
-def probe(ledger: Points, operation: str, *, verified_bound: int | None = None) -> Json:
+def probe(
+    ledger: Points, operation: str, *, verified_bound: int | None = None, day: date | None = None
+) -> Json:
     """Run one approved read after free-only entitlement and upper bound verification."""
     key = _credential()
     binding = os.getenv("INVESTOR_WIND_LEDGER")
@@ -231,9 +249,31 @@ def probe(ledger: Points, operation: str, *, verified_bound: int | None = None) 
         or Points(Path(binding)).uri != ledger.uri
     ):
         raise PermissionError("未确认免费只读权限或积分账本")
-    if operation == "price":
+    if operation not in FUND_READS and day is not None:
+        raise ValueError("此项不支持指定日期")
+    args: Json
+    if operation in FUND_READS:
+        if type(day) is not date or day >= datetime.now(LOCAL).date():
+            raise ValueError("仅允许指定已结束的自然日")
+        name = FUND_READS[operation]
+        if operation == "etf_daily":
+            # Fund K-lines default to forward adjustment and include suspended days.
+            args = dict(
+                windcode="512800.SH",
+                begin_date=str(day),
+                end_date=str(day),
+                period="10",
+                count=1,
+                aftype="2",
+                issusp="0",
+            )
+        else:
+            args = {
+                "question": f"基金001532在{day}的单位净值, 仅列代码、净值日期、单位净值及单位"
+            }
+    elif operation == "price":
         name = "market_call_tool"
-        args: Json = {
+        args = {
             "toolName": "securities_get_price",
             "arguments": '{"windCodes":["512800.SH"]}',
         }

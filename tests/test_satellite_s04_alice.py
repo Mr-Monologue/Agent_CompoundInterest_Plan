@@ -205,3 +205,76 @@ def test_second_ledger_rejected(tmp_path, isolated, ledger):
     with pytest.raises(PermissionError):
         alice.probe(other, "price", verified_bound=1)
     assert not calls
+
+
+@pytest.mark.parametrize("operation", ["etf_daily", "unit_nav"])
+def test_single_session_fund_read(ledger, isolated, operation, tmp_path):
+    from datetime import date
+
+    def reply(request):
+        assert str(request.url) == "https://mcp.windalice.com/vserver_fund_data/mcp/"
+        body = json.loads(request.content)
+        assert body["method"] == "tools/call"
+        params = body["params"]
+        if operation == "etf_daily":
+            assert params["name"] == "get_fund_kline"
+            assert params["arguments"] == dict(
+                windcode="512800.SH",
+                begin_date="2025-07-01",
+                end_date="2025-07-01",
+                period="10",
+                count=1,
+                aftype="2",
+                issusp="0",
+            )
+        else:
+            assert params["name"] == "get_fund_performance"
+            assert params["arguments"] == {
+                "question": "基金001532在2025-07-01的单位净值, 仅列代码、净值日期、单位净值及单位"
+            }
+        return httpx.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "result": {"content": [{"type": "text", "text": "synthetic-response"}]},
+            },
+        )
+
+    calls = isolated(reply)
+    day = date(2025, 7, 1)
+    result = alice.probe(ledger, operation, day=day, verified_bound=4)
+    assert result["content"][0]["text"] == "synthetic-response"
+    assert len(calls) == 1
+    assert ledger.status()["spent"] is None
+    pending = ledger.pending()
+    assert pending["operation"] == operation and pending["reserved"] == 4
+    assert pending["id"] == json.loads(calls[0].content)["id"]
+    ledger.reconcile(pending["id"], 2, "a" * 64)
+    assert ledger.pending() is None
+    assert ledger.status()["available"] == 298
+    assert b"synthetic-response" not in (tmp_path / "points.sqlite").read_bytes()
+
+
+@pytest.mark.parametrize(
+    "case", ["missing", "today", "future", "intraday", "text", "search", "unknown"]
+)
+def test_date_admission(ledger, isolated, case):
+    from datetime import date, datetime
+
+    calls = isolated(lambda _: pytest.fail("network"))
+    day = {
+        "missing": None,
+        "today": datetime.now(alice.LOCAL).date(),
+        "future": date.max,
+        "intraday": datetime(2025, 7, 1),
+        "text": "2025-07-01",
+    }.get(case, date(2025, 7, 1))
+    with pytest.raises(ValueError):
+        alice.probe(
+            ledger,
+            "calendar" if case == "search" else "etf_daily",
+            day=day,
+            verified_bound=None if case == "unknown" else 1,
+        )
+    assert not calls and ledger.status()["calls"] == 0
