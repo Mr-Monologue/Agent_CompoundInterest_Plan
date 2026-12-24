@@ -178,7 +178,11 @@ def pack(root: Path, *, public_only: bool = False) -> bytes:
             if not FILE.fullmatch(name):
                 raise ValueError("研究目录包含未批准文件")
             files[name] = path.read_text(encoding="utf-8")
-            if public_only and not validate_file(name, files[name]):
+    if public_only:
+        # Verify each snapshot first. Derived files span multiple captures.
+        sources: set[str] = set()
+        for name in sorted(files, key=lambda n: not n.startswith("book/snapshots/")):
+            if not validate_file(name, files[name], sources):
                 del files[name]
     payload = json.dumps(
         {"schema": 1, "account": account, "files": files}, sort_keys=True, ensure_ascii=False

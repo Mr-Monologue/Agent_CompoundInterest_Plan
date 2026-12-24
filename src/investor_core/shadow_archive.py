@@ -274,9 +274,116 @@ def unique_fields(pairs: list[tuple[str, object]]) -> Json:
     return result
 
 
+PUBLIC_STATUS = (
+    "开放申购",
+    "暂停申购",
+    "限大额",
+    "暂停大额申购",
+    "封闭期",
+    "暂停赎回",
+    "开放赎回",
+    "暂停申赎",
+    "未知",
+    "待核",
+)
+QUOTE_FIELDS = {
+    "sina": ("quotes.sina.cn", "symbol"),
+    "sohu": ("q.stock.sohu.com", "code"),
+    "eastmoney": ("push2his.eastmoney.com", "secid"),
+    "tencent": ("web.ifzq.gtimg.cn", "param"),
+}
+
+
+def channel_terms(value: Json) -> None:
+    """Terms come from outside the journal. Never accept a free-text receipt."""
+    for key, item in value.items():
+        if item is None:
+            continue
+        if key == "public_status":
+            valid = item in PUBLIC_STATUS
+        elif key == "pricing":
+            valid = item in ("NAV", "EXCHANGE_CLOSE")
+        elif key == "dividends":
+            valid = item in ("TOTAL_RETURN", "ETF_PRICE_ONLY", "UNIT_NAV", "UNKNOWN")
+        elif key in ("buy", "sell", "eligible"):
+            valid = type(item) is bool
+        elif key in ("apply_delay", "settle", "confirm"):
+            valid = type(item) is int and item >= 0
+        elif key in ("cutoff", "known_at", "until"):
+            pattern = {
+                "cutoff": r"\d\d:\d\d(?::\d\d)?",
+                "known_at": DAY + r"T[0-9:Z+.-]+",
+                "until": DAY,
+            }
+            valid = re.fullmatch(pattern[key], str(item)) is not None
+        else:
+            valid = (
+                re.fullmatch(r"-?[0-9]+(?:\.[0-9]+)?(?:[Ee][+-]?[0-9]+)?", str(item)) is not None
+            )
+        if not valid:
+            raise ValueError(DENIED)
+
+
+def quote_source(key: str, spec: Json) -> None:
+    host = provider(spec)
+    if key == "fixture" and host == "feed.invalid":
+        return
+    kind, _, code = key.partition("-")
+    if kind not in QUOTE_FIELDS or not re.fullmatch(CODE, code):
+        raise ValueError(DENIED)
+    expected_host, field = QUOTE_FIELDS[kind]
+    pairs = parse_qsl(urlsplit(spec["url"]).query, strict_parsing=True)
+    params = dict(pairs)
+    if len(params) != len(pairs):
+        raise ValueError(DENIED)
+    symbol = ("sh" if code.startswith("5") else "sz") + code
+    expected = {
+        "sina": symbol,
+        "sohu": "cn_" + code,
+        "eastmoney": ("1." if symbol.startswith("sh") else "0.") + code,
+        "tencent": symbol + ",day,,,20,",
+    }
+    if host != expected_host or params.get(field) != expected[kind]:
+        raise ValueError(DENIED)
+
+
+def check_quotes(series: Json, code: str, registered: set[str]) -> None:
+    if series.get("code") != code or not isinstance(series.get("rows"), list):
+        raise ValueError(DENIED)
+    for row in series["rows"]:
+        if not isinstance(row, dict) or not row.get("source"):
+            raise ValueError(DENIED)
+        for key in ("source", "amount_source"):
+            if key in row:
+                ref = row[key]
+                if not isinstance(ref, str) or ref not in registered:
+                    raise ValueError(DENIED)
+                if ref != "fixture" and not ref.endswith("-" + code):
+                    raise ValueError(DENIED)
+
+
+def checked_sources(raw: Json) -> set[str]:
+    """Each raw observation needs a matching source in its own evidence packet."""
+    current: set[str] = set()
+    for key, spec in raw["sources"].items():
+        if key == "fixture" or key.partition("-")[0] in QUOTE_FIELDS:
+            quote_source(key, spec)
+            current.add(key)
+    for code, series in raw["paths"].items():
+        check_quotes(series, code, current)
+    for instrument in [*raw.get("funds", []), raw.get("original")]:
+        if instrument and instrument.get("source") not in raw["sources"]:
+            raise ValueError(DENIED)
+    return current
+
+
 def inspect(role: str, value: object) -> None:
     if role in {"provider", "raw", "state", "result", "series"} and not isinstance(value, dict):
         raise ValueError(DENIED)
+    if role == "terms" and value is not None:
+        if not isinstance(value, dict):
+            raise ValueError(DENIED)
+        channel_terms(value)
     if isinstance(value, list):
         for item in value:
             inspect(role, item)
@@ -331,17 +438,21 @@ def inspect(role: str, value: object) -> None:
                         "incomplete same-quarter holdings",
                         "ValueError",
                         "ReadTimeout",
+                        "HTTPStatusError",
                     }
                     for k, n in item.items()
                 ):
                     raise ValueError(DENIED)
                 continue
             inspect(child, item)
-    elif isinstance(value, str) and value.lstrip().startswith(("{", "[", '"')):
+    elif isinstance(value, str) and (
+        value.lstrip().startswith(("{", "[", '"'))
+        or re.search(r"订单号|交易流水号|客户编号|确认份额|实付金额", value)
+    ):
         raise ValueError(DENIED)
 
 
-def validate_file(name: str, content: str) -> bool:
+def validate_file(name: str, content: str, sources: set[str] | None = None) -> bool:
     """Return False only for recognized, disposable web caches kept on the local host."""
     value = json.loads(content, object_pairs_hook=unique_fields)
     if not isinstance(value, dict):
@@ -418,4 +529,17 @@ def validate_file(name: str, content: str) -> bool:
         ):
             raise ValueError(DENIED)
     inspect(role, value)
+    if role == "snapshots":
+        if not isinstance(value.get("raw"), dict):
+            raise ValueError(DENIED)
+        current = checked_sources(value["raw"])
+        if sources is not None:
+            sources.update(current)
+    elif role == "series":
+        check_quotes(value, name.split("/")[2], sources or set())
+    elif role == "records":
+        state = value["state"]
+        for key in ("marks", "fills", "price_observations"):
+            for code, points in state.get(key, {}).items():
+                check_quotes({"code": code, "rows": list(points.values())}, code, sources or set())
     return True
