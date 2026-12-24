@@ -1,0 +1,265 @@
+"""Wind Alice 4.0 gateway. Public probes only, no automatic retries or data cache."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sqlite3
+import uuid
+from collections.abc import Iterator
+from contextlib import closing
+from datetime import datetime
+from pathlib import Path
+
+import httpx
+
+from investor_core.personal_brief import Json
+from investor_core.personal_discovery import LOCAL
+
+ENDPOINT = "https://mcp.windalice.com/vserver_wind_tools/mcp/"
+QUESTIONS = {
+    "etf": "银行ETF 512800.SH 最近已收盘交易日的收盘价和成交额, 含日期、币种及单位",
+    "nav": "公募基金 001532 最近已披露的单位净值和净值日期",
+    "calendar": "上海证券交易所最近交易日和休市日的交易日历",
+}
+MAX_POINTS = 300
+
+
+class Points:
+    """One explicitly provisioned ledger per grant. No implicit reset or rollover."""
+
+    def __init__(self, path: Path):
+        if not path.is_absolute() or not path.is_file():
+            raise ValueError("缺少积分账本")
+        self.uri = path.as_uri() + "?mode=rw"
+
+    @classmethod
+    def create(cls, path: Path, available: int) -> Points:
+        if not path.is_absolute() or type(available) is not int or not 0 <= available <= MAX_POINTS:
+            raise ValueError("不可用的积分额度")
+        path.touch(mode=0o600, exist_ok=False)
+        ledger = cls(path)
+        with closing(sqlite3.connect(ledger.uri, uri=True)) as db, db:
+            db.execute("CREATE TABLE grant_limit(points INTEGER NOT NULL)")
+            db.execute("INSERT INTO grant_limit VALUES (?)", (available,))
+            db.execute(
+                "CREATE TABLE attempts(id TEXT PRIMARY KEY, probe TEXT, started TEXT, "
+                "reserved INTEGER NOT NULL, actual INTEGER, ok INTEGER, receipt TEXT UNIQUE)"
+            )
+        return ledger
+
+    @staticmethod
+    def _balance(db: sqlite3.Connection) -> tuple[int, int, int]:
+        (limit,) = db.execute("SELECT points FROM grant_limit").fetchall()
+        ceiling = limit[0]
+        used, held, pending = db.execute(
+            "SELECT COALESCE(SUM(actual),0), "
+            "COALESCE(SUM(CASE WHEN actual IS NULL THEN reserved END),0), "
+            "COUNT(*) - COUNT(actual) FROM attempts"
+        ).fetchone()
+        if not 0 <= ceiling <= MAX_POINTS or not 0 <= used + held <= ceiling:
+            raise ValueError("积分账本异常")
+        return ceiling - used - held, held, pending
+
+    def status(self) -> Json:
+        with closing(sqlite3.connect(self.uri, uri=True)) as db, db:
+            db.execute("BEGIN")
+            remaining, held, pending = self._balance(db)
+            calls, failed, actual = db.execute(
+                "SELECT COUNT(*), COUNT(CASE WHEN ok=0 THEN 1 END), COALESCE(SUM(actual),0) "
+                "FROM attempts"
+            ).fetchone()
+            return dict(
+                calls=calls,
+                failed=failed,
+                verified=actual,
+                held=held,
+                pending=pending,
+                available=remaining,
+                spent=None if pending else actual,
+            )
+
+    def reserve(self, probe: str, bound: int | None) -> str:
+        if probe not in (*QUESTIONS, "price") or type(bound) is not int or bound <= 0:
+            raise ValueError("未核实工具或单次积分上限")
+        with closing(sqlite3.connect(self.uri, uri=True)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            available, _, pending = self._balance(db)
+            if pending or bound > available:
+                raise ValueError("积分待核对或额度不足")
+            identifier = uuid.uuid4().hex
+            db.execute(
+                "INSERT INTO attempts VALUES (?,?,?,?,NULL,NULL,NULL)",
+                (identifier, probe, datetime.now(LOCAL).isoformat(), bound),
+            )
+            return identifier
+
+    def finish(self, identifier: str, ok: bool) -> None:
+        with closing(sqlite3.connect(self.uri, uri=True)) as db, db:
+            if (
+                db.execute(
+                    "UPDATE attempts SET ok=? WHERE id=? AND ok IS NULL", (int(ok), identifier)
+                ).rowcount
+                != 1
+            ):
+                raise ValueError("请求状态异常")
+
+    def reconcile(self, identifier: str, actual: int, receipt_digest: str) -> None:
+        """Use only a matched billing receipt, never the tool payload or balance guess."""
+        if (
+            type(actual) is not int
+            or actual < 0
+            or len(receipt_digest) != 64
+            or not set(receipt_digest) <= set("0123456789abcdef")
+        ):
+            raise ValueError("回执无效")
+        with closing(sqlite3.connect(self.uri, uri=True)) as db, db:
+            if (
+                db.execute(
+                    "UPDATE attempts SET actual=?, receipt=? WHERE id=? AND actual IS NULL "
+                    "AND ok IS NOT NULL AND reserved>=?",
+                    (actual, receipt_digest, identifier, actual),
+                ).rowcount
+                != 1
+            ):
+                raise ValueError("回执超出预留或已核销")
+
+
+def _lines(response: httpx.Response) -> Iterator[str]:
+    size = 0
+    partial = b""
+    for chunk in response.iter_bytes():
+        size += len(chunk)
+        if size > 2_000_000:
+            raise ValueError("响应超限")
+        *lines, partial = (partial + chunk).split(b"\n")
+        for line in lines:
+            yield line.rstrip(b"\r").decode("utf-8")
+    if partial:
+        yield partial.decode("utf-8")
+
+
+def _result(response: httpx.Response, identifier: str) -> Json:
+    if response.status_code != 200:
+        raise ValueError("Wind HTTP 请求失败")
+    stream = "text/event-stream" in response.headers.get("content-type", "")
+    lines: list[str] = []
+    for line in _lines(response):
+        if not stream:
+            lines.append(line)
+        elif line.startswith("data:"):
+            lines.append(line[5:].lstrip())
+        elif not line and lines:
+            data = json.loads("\n".join(lines))
+            if data.get("id") == identifier:
+                break
+            lines.clear()
+    message = json.loads("\n".join(lines))
+    result = message.get("result")
+    if (
+        message.get("jsonrpc") != "2.0"
+        or message.get("id") != identifier
+        or "error" in message
+        or not isinstance(result, dict)
+        or result.get("isError", False)
+    ):
+        raise ValueError("Wind 回执不匹配或工具受限")
+    return result
+
+
+def _credential() -> str:
+    key = os.getenv("WIND_API_KEY")
+    if (
+        not key
+        or not re.fullmatch(r"[!-~]+", key)
+        or os.getenv("CI")
+        or os.getenv("GITHUB_ACTIONS")
+    ):
+        raise PermissionError("Wind 凭据或运行环境不符")
+    return key
+
+
+def _request(payload: Json, key: str) -> Json:
+    # Preserve the host's HTTPS proxy for domain-limited Vault substitution.
+    identifier = payload["id"]
+    try:
+        with (
+            httpx.Client(follow_redirects=False, timeout=15) as client,
+            client.stream(
+                "POST",
+                ENDPOINT,
+                json=payload,
+                headers={
+                    "Authorization": f"Bearer {key}",
+                    "Accept": "application/json, text/event-stream",
+                    "User-Agent": "ValueDCA/1.0 Wind-MCP/4.0.0",
+                },
+            ) as response,
+        ):
+            result = _result(response, identifier)
+            if key in json.dumps(result, ensure_ascii=False):
+                raise ValueError
+            return result
+    except Exception:
+        pass
+    raise ValueError("Wind 请求失败或回执不可验证")
+
+
+def capabilities() -> dict[str, bool]:
+    """List only gateway capabilities. No tools/call and no raw server text in output."""
+    payload = {"jsonrpc": "2.0", "id": uuid.uuid4().hex, "method": "tools/list", "params": {}}
+    result = _request(payload, _credential())
+    tools = result.get("tools")
+    if not isinstance(tools, list):
+        raise ValueError("无法核实工具目录")
+    return {
+        name: any(isinstance(t, dict) and t.get("name") == name for t in tools)
+        for name in ("market_search_tools", "market_call_tool")
+    }
+
+
+def probe(ledger: Points, operation: str, *, verified_bound: int | None = None) -> Json:
+    """Run one approved read after free-only entitlement and upper bound verification."""
+    key = _credential()
+    binding = os.getenv("INVESTOR_WIND_LEDGER")
+    if (
+        os.getenv("INVESTOR_WIND_LICENSE") != "read-only"
+        or os.getenv("INVESTOR_WIND_PLAN") != "free-only"
+        or not binding
+        or not Path(binding).is_absolute()
+        or Points(Path(binding)).uri != ledger.uri
+    ):
+        raise PermissionError("未确认免费只读权限或积分账本")
+    if operation == "price":
+        name = "market_call_tool"
+        args: Json = {
+            "toolName": "securities_get_price",
+            "arguments": '{"windCodes":["512800.SH"]}',
+        }
+    elif operation in QUESTIONS:
+        name = "market_search_tools"
+        args = {"question": QUESTIONS[operation], "topK": 1}
+    else:
+        raise ValueError("不支持的抽查")
+    identifier = ledger.reserve(operation, verified_bound)
+    payload = {
+        "jsonrpc": "2.0",
+        "id": identifier,
+        "method": "tools/call",
+        "params": {"name": name, "arguments": args, "_meta": {"clientVersion": "4.0.0"}},
+    }
+    ok = False
+    try:
+        result = _request(payload, key)
+        ok = True
+        return result
+    finally:
+        ledger.finish(identifier, ok)
+
+
+if __name__ == "__main__":
+    try:
+        print(json.dumps(capabilities()))
+    except (PermissionError, ValueError) as error:
+        raise SystemExit(str(error)) from None
