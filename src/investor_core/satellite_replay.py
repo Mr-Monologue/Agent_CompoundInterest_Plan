@@ -147,6 +147,25 @@ def channel_at(changes: Json, day: str, default: Json, *, application: bool = Fa
     return {} if unknown else latest
 
 
+def remaining_units(point: Json, purchased: D, unsold: D, exits: list[Json]) -> D:
+    """Value an open lot on the supplied receipt or mark's own dividend history."""
+    scale = D(point["share_scale"])
+    if not unsold or not exits or "reinvest" not in point:
+        return unsold * scale
+    # Apply corrections before a partial sale to the entire purchase. Subtract
+    # exactly the shares sold, including only their *subsequent* distributions.
+    balance = purchased * scale
+    for sale in exits:
+        removed = D(sale["units"])
+        for day, ratio in sorted(point["reinvest"].items()):
+            if day > sale["pricing"]:
+                removed *= D(ratio)
+        balance -= removed
+    if balance < 0:
+        raise ValueError("分红订正与已赎回份额冲突")
+    return balance
+
+
 def experiment(
     days: list[str],
     path: Json,
@@ -165,7 +184,7 @@ def experiment(
     confirmed = buy + t["confirm"]
     fees = D(0)
     cash = CAPITAL - STAKE
-    units = D(0)
+    purchased = units = D(0)
     paid = D(0)
     pending: tuple[int, D, str] | None = None
     sale_terms = t
@@ -197,7 +216,7 @@ def experiment(
         if i == buy:
             paid = STAKE * D(t["buy_fee"])
             fees += paid
-            units = (STAKE - paid) / D(path[day]["price"])
+            purchased = units = (STAKE - paid) / D(path[day]["price"])
             action = "买入计价"
         if i == confirmed:
             action = "确认持有"
@@ -226,7 +245,8 @@ def experiment(
             # Model quantities use the entry scale. Channel limits and receipts
             # use real fund units after reinvestment known on the pricing date.
             scale = D(path[day]["share_scale"]) if lot_nav else D(1)
-            held, requested = units * scale, qty * scale
+            held = remaining_units(path[day], purchased, units, exits) if lot_nav else units
+            requested = held if qty == units else qty * scale
             rejection = refused
             if channels is not None:
                 rejection = (
@@ -250,7 +270,12 @@ def experiment(
                 )
                 action = f"退出受阻, {rejection}"
             else:
-                gross = qty * price
+                entry_qty = requested / scale if lot_nav else qty
+                gross = (
+                    requested * D(str(path[day]["unit_nav"]))
+                    if lot_nav and "unit_nav" in path[day]
+                    else qty * price
+                )
                 fee = gross * D(sale_terms["sell_fee"])
                 fees += fee
                 units -= qty
@@ -267,7 +292,7 @@ def experiment(
                         "pricing": day,
                         "reason": reason,
                         "net": money(net),
-                        **({"entry_units": str(qty)} if scale != 1 else {}),
+                        **({"entry_units": str(entry_qty)} if scale != 1 else {}),
                         "available": days[release] if release < len(days) else None,
                         "units": str(requested),
                         "fee": money(fee),
@@ -284,8 +309,14 @@ def experiment(
                 )
             pending = None
         reserved = STAKE if i < buy else D(0)
-        mark = D(marks[day]["price"]) if marks and day in marks and units else price
-        wealth = cash + reserved + sum(receivable.values(), D(0)) + units * mark
+        point = marks.get(day) if marks else None
+        mark = D(point["price"]) if point and units else price
+        shares, market = units, units * mark
+        if lot_nav and units:
+            valuation = point or path[day]
+            shares = remaining_units(valuation, purchased, units, exits)
+            market = shares * D(str(valuation.get("unit_nav", mark)))
+        wealth = cash + reserved + sum(receivable.values(), D(0)) + market
         value = wealth - (CAPITAL - STAKE)
         if i <= last:
             high = max(high, wealth)
@@ -352,7 +383,6 @@ def experiment(
                 refused = restriction
                 pending = (i + delay, qty, reason)
                 action = (action + " " + reason + "申请").strip()
-        mark_scale = D(marks[day]["share_scale"]) if lot_nav and marks and day in marks else D(1)
         history.append(
             {
                 "day": day,
@@ -360,13 +390,13 @@ def experiment(
                 "cash": money(cash),
                 "reserved": money(reserved),
                 "receivable": money(sum(receivable.values(), D(0))),
-                "units": str(units * mark_scale),
+                "units": str(shares),
                 "equity": money(wealth),
                 "trade": money(value),
             }
         )
         if decisions is not None:
-            history[-1].update(market=money(units * mark), fees=money(fees))
+            history[-1].update(market=money(market), fees=money(fees))
             if i == 1:
                 history[-1]["action"] = "申请 / " + history[-1]["action"]
         if i >= cutoff and not units and not receivable:

@@ -1,5 +1,6 @@
 """Late dividend evidence and public archive boundaries. Only artificial transports."""
 
+from decimal import ROUND_HALF_UP
 from decimal import Decimal as D
 
 import pytest
@@ -51,7 +52,9 @@ def test_correct_between_sales(tmp_path, advance, cash, subsequent):
         assert previous[key] == locked[key]
     assert previous["available"] == "2025-07-14"
     assert abs(D(final["units"]) - expected) < D("1e-20")
-    assert D(final["net"]) == round(expected * nav * D(".995"), 2)
+    assert D(final["net"]) == (expected * nav * D(".995")).quantize(
+        D(".01"), rounding=ROUND_HALF_UP
+    )
     assert D(staged(result)["ledger"][-1]["units"]) == 0
     # A new correction after liquidation cannot reopen this position.
     after = staged(advance(root, packet(12, 12, subsequent)))
