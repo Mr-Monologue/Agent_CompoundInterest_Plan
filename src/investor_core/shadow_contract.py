@@ -14,11 +14,16 @@ from datetime import date, datetime, time
 from decimal import Decimal
 from urllib.parse import parse_qsl, urlsplit
 
+from investor_core.shadow_quality import SSE
+
 DENIED = "未核实的公开研究归档结构或来源, 已阻止外传"
 CODE = r"[0-9]{6}"
 DAY = r"20[0-9]{2}-[0-9]{2}-[0-9]{2}"
 SOURCE = rf"(?:catalog|fixture|(?:sina|sohu|profile|eastmoney|tencent)-{CODE}|top-{CODE}-{DAY})"
-STAMP = DAY + r"T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|[+-][0-9]{2}:[0-9]{2})"
+STAMP = (
+    DAY + r"T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?"
+    r"(?:Z|[+-](?:0[0-9]|1[0-3]):[0-5][0-9]|[+-]14:00)"
+)
 DECIMAL = r"-?[0-9]+(?:\.[0-9]+)?(?:[Ee][+-]?[0-9]+)?"
 SINA = "quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData"
 SOHU = "q.stock.sohu.com/hisHq"
@@ -123,11 +128,7 @@ def compact_day(value: object) -> bool:
 
 
 def count_param(value: object) -> bool:
-    return (
-        isinstance(value, str)
-        and matches(r"[1-9][0-9]{0,3}", value)
-        and 1 <= int(value) <= 1000
-    )
+    return isinstance(value, str) and matches(r"[1-9][0-9]{0,3}", value) and 1 <= int(value) <= 1000
 
 
 # The URL is a structured request, not free text. Each route has its own
@@ -233,13 +234,18 @@ def registered_source(key: str, value: dict[str, object]) -> bool:
         return False
     if key.startswith("top-") and route == TOP:
         code, period = key[4:10], key[11:]
-        if day(period) and params == {
-            "type": "jjcc",
-            "code": code,
-            "topline": "10",
-            "year": period[:4],
-            "month": str(int(period[5:7])),
-        }:
+        if (
+            day(period)
+            and period[5:] in {"03-31", "06-30", "09-30", "12-31"}
+            and params
+            == {
+                "type": "jjcc",
+                "code": code,
+                "topline": "10",
+                "year": period[:4],
+                "month": str(int(period[5:7])),
+            }
+        ):
             return False
     kind, _, code = key.partition("-")
     symbol = ("sh" if code.startswith("5") else "sz") + code
@@ -321,7 +327,12 @@ fields(
 fields("admitted", lambda value: boolean(value) or integer(value))
 fields("cash market", lambda value: boolean(value) or number(value))
 fields("limit", number)
-fields("basis data_version", public_text)
+PRICE_BASES = ("TOTAL_RETURN", "UNIT_NAV", "ETF_PRICE_ONLY")
+fields("data_version", exact(*PRICE_BASES))
+fields("basis", public_text)
+fields(
+    "calendar_basis", exact(SSE, "沪深 300 ETF 有报价的交易日, 未取得独立交易所日历", "样本交易日")
+)
 fields("currency", exact("CNY"))
 fields("calendar", exact("CN"))
 fields("mode", exact("PUBLIC", "PUBLIC_REPLAY", "HISTORICAL", "SYNTHETIC"))
@@ -355,7 +366,7 @@ fields(
 fields("amount_source sources", pattern(SOURCE))
 fields("url", lambda value: isinstance(value, str))  # source_request checks the entire envelope.
 fields(
-    "action actions alternatives bias blocked calendar_basis change cost cost_basis counter "
+    "action actions alternatives bias blocked change cost cost_basis counter "
     "decision display_text evaluation invalidate invalidation kind labels no_action profile "
     "public_status reason regular_block review review_status status strength tool_block trade "
     "trigger weekly_text public_reason",
@@ -363,8 +374,9 @@ fields(
 )
 fields(
     "name family target public_label",
-    lambda value: isinstance(value, str) and len(value) <= 160 and "\n" not in value
-    and public_text(value),
+    lambda value: (
+        isinstance(value, str) and len(value) <= 160 and "\n" not in value and public_text(value)
+    ),
 )
 fields("category", exact("宽基", "行业", "主题", "风格"))
 fields("outside exit_blocked", lambda value: boolean(value) or public_text(value))
