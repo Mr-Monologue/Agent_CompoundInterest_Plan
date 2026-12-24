@@ -5,13 +5,17 @@ from __future__ import annotations
 import json
 import re
 from copy import deepcopy
+from datetime import datetime
 
 from investor_core.personal_brief import Json
+from investor_core.personal_discovery import LOCAL
+from investor_core.satellite_sources import PANEL
 from investor_core.satellite_value import report as render_report
 from investor_core.shadow_contract import (
     CODE,
     DAY,
     DENIED,
+    PRICE_BASES,
     SOURCE,
     day,
     number,
@@ -21,6 +25,7 @@ from investor_core.shadow_contract import (
     stamp,
 )
 from investor_core.shadow_forward import check_payload
+from investor_core.shadow_quality import SSE, calendar
 
 # Keys are journal roles, not a global vocabulary. In particular only a decision
 # may contain simulated orders, and each must have the locked signal shape.
@@ -298,6 +303,8 @@ EMPTY = {
     "suitability",
     "external_flows",
 }
+
+
 def provider(value: Json) -> str:
     route, _ = source_request(value)
     return route.split("/", 1)[0]
@@ -322,6 +329,8 @@ PUBLIC_STATUS = (
     "未知",
     "待核",
 )
+
+
 def channel_terms(value: Json) -> None:
     """Terms come from outside the journal. Never accept a free-text receipt."""
     for key, item in value.items():
@@ -352,9 +361,32 @@ def channel_terms(value: Json) -> None:
             raise ValueError(DENIED)
 
 
-def check_quotes(series: Json, code: str, registered: set[str]) -> None:
-    if series.get("code") != code or not isinstance(series.get("rows"), list):
+# A retained row needs its exact earlier evidence, not just a matching provider name.
+History = dict[tuple[str, str], set[str]]
+
+
+def row_identity(row: Json) -> str:
+    return json.dumps(row, sort_keys=True, separators=(",", ":"))
+
+
+def check_quotes(
+    series: Json,
+    code: str,
+    registered: set[str],
+    *,
+    captured: datetime | None = None,
+    retained: set[str] | None = None,
+    ranges: dict[str, tuple[str, str]] | None = None,
+) -> None:
+    statuses = ("CLOSED", "FINAL", "COMPLETE", "收盘")
+    if (
+        series.get("code") != code
+        or not isinstance(series.get("rows"), list)
+        or series.get("status", "CLOSED") not in statuses
+        or ("basis" in series and series["basis"] not in PRICE_BASES)
+    ):
         raise ValueError(DENIED)
+    seen = set()
     for row in series["rows"]:
         if (
             not isinstance(row, dict)
@@ -363,33 +395,106 @@ def check_quotes(series: Json, code: str, registered: set[str]) -> None:
             or not stamp(row.get("known_at"))
             or not number(row.get("price"))
             or float(row["price"]) <= 0
-            or ("amount" in row and row["amount"] is not None and (
-                not number(row["amount"]) or float(row["amount"]) < 0
-            ))
+            or ("basis" in row and row["basis"] not in PRICE_BASES)
+            or row.get("status", "CLOSED") not in statuses
+            or ("unit_nav" in row and (not number(row["unit_nav"]) or float(row["unit_nav"]) <= 0))
+            or (
+                "distribution" in row
+                and (not number(row["distribution"]) or float(row["distribution"]) < 0)
+            )
+            or not isinstance(row.get("reinvest", {}), dict)
+            or any(
+                not day(d) or d > row["day"] or not number(factor) or float(factor) < 1
+                for d, factor in row.get("reinvest", {}).items()
+            )
+            or (
+                "amount" in row
+                and row["amount"] is not None
+                and (not number(row["amount"]) or float(row["amount"]) < 0)
+            )
         ):
             raise ValueError(DENIED)
+        known = datetime.fromisoformat(row["known_at"]).astimezone(LOCAL)
+        if (
+            row["day"] in seen
+            or row["day"] > known.date().isoformat()
+            or (captured is not None and known > captured)
+        ):
+            raise ValueError(DENIED)
+        seen.add(row["day"])
         for key in ("source", "amount_source"):
             if key in row:
                 ref = row[key]
-                if not isinstance(ref, str) or ref not in registered:
+                if not isinstance(ref, str) or (
+                    ref not in registered and (not retained or row_identity(row) not in retained)
+                ):
                     raise ValueError(DENIED)
+                if ranges and ref in ranges:
+                    start, end = ranges[ref]
+                    if not start <= row["day"].replace("-", "") <= end and (
+                        not retained or row_identity(row) not in retained
+                    ):
+                        raise ValueError(DENIED)
                 if ref != "fixture" and not ref.endswith("-" + code):
                     raise ValueError(DENIED)
 
 
-def checked_sources(raw: Json) -> set[str]:
+def checked_sources(raw: Json, history: History | None = None) -> set[str]:
     """Each raw observation needs a matching source in its own evidence packet."""
+    if not stamp(raw.get("captured_at")) or raw.get("basis") not in PRICE_BASES:
+        raise ValueError(DENIED)
+    captured = datetime.fromisoformat(raw["captured_at"]).astimezone(LOCAL)
+    if raw.get("calendar_basis") == SSE:
+        proof = calendar(captured.date())
+        if proof["source"] != SSE or raw.get("holidays") != proof["holidays"]:
+            raise ValueError(DENIED)
     current: set[str] = set()
+    ranges = {}
     for key, spec in raw["sources"].items():
         if registered_source(key, spec):
             current.add(key)
+            _, params = source_request(spec)
+            if "end" in params:
+                ranges[key] = (params.get("beg", params.get("start", "")), params["end"])
+        if datetime.fromisoformat(spec["retrieved_at"]) > captured:
+            raise ValueError(DENIED)
     for code, series in raw["paths"].items():
-        check_quotes(series, code, current)
+        if (
+            series.get("calendar") != "CN"
+            or series.get("currency") != "CNY"
+            or series.get("basis", raw["basis"]) not in PRICE_BASES
+        ):
+            raise ValueError(DENIED)
+        retained = raw.get("retained", {}).get(code)
+        prior = (
+            history.get((code, retained))
+            if history and retained and retained < str(captured.date())
+            else None
+        )
+        check_quotes(series, code, current, captured=captured, retained=prior, ranges=ranges)
+    if "fixture" not in raw["sources"]:
+        for code, desc in raw.get("directions", {}).items():
+            if PANEL.get(code) != (desc.get("category"), desc.get("name")):
+                raise ValueError(DENIED)
+    codes = set()
+    for instrument in raw.get("funds", []):
+        if not isinstance(instrument, dict) or instrument.get("code") in codes:
+            raise ValueError(DENIED)
+        codes.add(instrument.get("code"))
     for instrument in [*raw.get("funds", []), raw.get("original")]:
-        if instrument:
+        if instrument is not None:
             source = instrument.get("source")
             code = instrument.get("code")
-            if source not in raw["sources"] or source not in ("fixture", "profile-" + str(code)):
+            if (
+                not code
+                or (
+                    source != "fixture"
+                    and "known_at" in instrument
+                    and datetime.fromisoformat(instrument["known_at"]) > captured
+                )
+                or source not in raw["sources"]
+                or source not in ("fixture", "profile-" + str(code))
+            ):
                 raise ValueError(DENIED)
     return current
 
@@ -410,9 +515,13 @@ def inspect(role: str, value: object) -> None:
         if role in MAPS:
             pattern, subrole = MAPS[role]
             for key, item in value.items():
-                if not re.fullmatch(pattern, key):
+                if not re.fullmatch(pattern, key) or (pattern == DAY and not day(key)):
                     raise ValueError(DENIED)
                 inspect(subrole, item)
+                if role == "sources":
+                    registered_source(key, item)
+                if role == "points" and item.get("day") != key:
+                    raise ValueError(DENIED)
             return
         if role not in SCHEMA or not value.keys() <= SCHEMA[role]:
             raise ValueError(DENIED)
@@ -479,6 +588,9 @@ def checked_report(value: Json) -> None:
     try:
         result = value["result"]
         expected = deepcopy(result)
+        # S03 reports predate these optional diagnostics. Re-render a copy only.
+        for key in ("calendar_gaps", "calendar_conflicts", "basis_gaps"):
+            expected.setdefault(key, [])
         render_report(expected, value["state"])
         if any(expected[k] != result[k] for k in ("display_text", "weekly_text")):
             raise ValueError(DENIED)
@@ -486,7 +598,9 @@ def checked_report(value: Json) -> None:
         raise ValueError(DENIED) from None
 
 
-def validate_file(name: str, content: str, sources: set[str] | None = None) -> bool:
+def validate_file(
+    name: str, content: str, sources: set[str] | None = None, history: History | None = None
+) -> bool:
     """Return False only for recognized, disposable web caches kept on the local host."""
     value = json.loads(content, object_pairs_hook=unique_fields)
     if not isinstance(value, dict):
@@ -567,7 +681,7 @@ def validate_file(name: str, content: str, sources: set[str] | None = None) -> b
     if role == "snapshots":
         if not isinstance(value.get("raw"), dict):
             raise ValueError(DENIED)
-        current = checked_sources(value["raw"])
+        current = checked_sources(value["raw"], history)
         if sources is not None:
             sources.update(current)
     elif role == "series":
@@ -587,12 +701,42 @@ def public_archive(files: dict[str, str], *, allow_fixture: bool = False) -> dic
     Bind generated presentation to records, so even an interrupted first
     report cannot become an unattested outbound note.
     """
+    try:
+        return _public_archive(files, allow_fixture=allow_fixture)
+    except (AttributeError, IndexError, KeyError, TypeError, ArithmeticError, ValueError):
+        raise ValueError(DENIED) from None
+
+
+def _public_archive(files: dict[str, str], *, allow_fixture: bool) -> dict[str, str]:
     sources: set[str] = set()
-    accepted = {
-        name: files[name]
-        for name in sorted(files, key=lambda n: not n.startswith("book/snapshots/"))
-        if validate_file(name, files[name], sources)
+    accepted = {}
+    snapshots = {}
+    evidence = {
+        json.loads(body)["result"]["evidence_id"]
+        for name, body in files.items()
+        if name.startswith("book/records/")
     }
+    history: History = {}
+    for name, body in files.items():
+        if name.startswith("book/snapshots/"):
+            snapshots[name] = json.loads(body).get("raw", {})
+    for name in sorted(
+        snapshots, key=lambda n: datetime.fromisoformat(snapshots[n]["captured_at"])
+    ):
+        validate_file(name, files[name], sources, history)
+        accepted[name] = files[name]
+        if name.split("/")[-1][:-5] in evidence:
+            raw = snapshots[name]
+            date_key = (
+                datetime.fromisoformat(raw["captured_at"]).astimezone(LOCAL).date().isoformat()
+            )
+            for code, series in raw["paths"].items():
+                history.setdefault((code, date_key), set()).update(
+                    row_identity(r) for r in series["rows"]
+                )
+    for name, body in files.items():
+        if name not in snapshots and validate_file(name, body, sources):
+            accepted[name] = body
     bound: dict[str, Json] = {}
     for name, content in accepted.items():
         if not allow_fixture and (
@@ -605,6 +749,9 @@ def public_archive(files: dict[str, str], *, allow_fixture: bool = False) -> dic
             raise ValueError(DENIED)
         if name.startswith("book/records/"):
             result = json.loads(content)["result"]
+            snapshot = snapshots.get("book/snapshots/" + result["evidence_id"] + ".json")
+            if not snapshot or result["brief"].get("sources") != snapshot["sources"]:
+                raise ValueError(DENIED)
             report_name = "book/reports/" + result["record"].replace(chr(92), "/").split("/")[-1]
             if report_name in bound:
                 raise ValueError(DENIED)
