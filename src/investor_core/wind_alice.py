@@ -28,6 +28,10 @@ QUESTIONS = {
 MAX_POINTS = 300
 
 
+def _now() -> datetime:
+    return datetime.now(LOCAL)
+
+
 class Points:
     """One explicitly provisioned ledger per grant. No implicit reset or rollover."""
 
@@ -79,6 +83,7 @@ class Points:
                 held=held,
                 pending=pending,
                 available=remaining,
+                gift_limit=0 if pending else min(remaining, self._gift(db, _now())),
                 spent=None if pending else actual,
             )
 
@@ -94,7 +99,68 @@ class Points:
                 raise ValueError("积分账本异常")
             return dict(rows[0]) if rows else None
 
-    def reserve(self, probe: str, bound: int | None) -> str:
+    @staticmethod
+    def _settlements(db: sqlite3.Connection) -> None:
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS settlements "
+            "(attempt TEXT PRIMARY KEY, settled TEXT NOT NULL)"
+        )
+
+    def observe_gift(self, points: int, observed: datetime, expires: datetime) -> None:
+        """Record verified daily gift evidence without increasing the project budget."""
+        if (
+            type(points) is not int
+            or not 0 <= points <= MAX_POINTS
+            or not isinstance(observed, datetime)
+            or observed.utcoffset() is None
+            or not isinstance(expires, datetime)
+            or expires.utcoffset() is None
+        ):
+            raise ValueError("赠分证据不完整")
+        observed, expires = observed.astimezone(LOCAL), expires.astimezone(LOCAL)
+        with closing(sqlite3.connect(self.uri, uri=True)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            now = _now()
+            if (
+                self._balance(db)[2]
+                or not observed <= now < expires
+                or observed.date() != expires.date()
+            ):
+                raise ValueError("赠分日期无效或仍有待核销请求")
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS daily_gift "
+                "(observed TEXT PRIMARY KEY, expires TEXT, points INTEGER, used TEXT)"
+            )
+            self._settlements(db)
+            latest = db.execute(
+                "SELECT MAX(t) FROM (SELECT observed AS t FROM daily_gift "
+                "UNION ALL SELECT started FROM attempts UNION ALL SELECT settled FROM settlements)"
+            ).fetchone()[0]
+            if latest and observed <= datetime.fromisoformat(latest):
+                raise ValueError("需要更新的赠分证据")
+            db.execute(
+                "INSERT INTO daily_gift VALUES (?,?,?,NULL)",
+                (observed.isoformat(), expires.isoformat(), points),
+            )
+
+    @staticmethod
+    def _gift(db: sqlite3.Connection, now: datetime) -> int:
+        if not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='daily_gift'"
+        ).fetchone():
+            return 0
+        row = db.execute(
+            "SELECT observed, expires, points, used FROM daily_gift ORDER BY observed DESC LIMIT 1"
+        ).fetchone()
+        if (
+            not row
+            or row[3] is not None
+            or not datetime.fromisoformat(row[0]) <= now < datetime.fromisoformat(row[1])
+        ):
+            return 0
+        return int(row[2])
+
+    def reserve(self, probe: str, bound: int | None, *, live: bool = False) -> str:
         if probe not in (*QUESTIONS, *FUND_READS, "price") or type(bound) is not int or bound <= 0:
             raise ValueError("未核实工具或单次积分上限")
         with closing(sqlite3.connect(self.uri, uri=True)) as db, db:
@@ -102,10 +168,19 @@ class Points:
             available, _, pending = self._balance(db)
             if pending or bound > available:
                 raise ValueError("积分待核对或额度不足")
+            now = _now()
             identifier = uuid.uuid4().hex
+            if live:
+                if bound > self._gift(db, now):
+                    raise ValueError("缺少当日可用赠分或需更新共享余额")
+                db.execute(
+                    "UPDATE daily_gift SET used=? WHERE observed="
+                    "(SELECT MAX(observed) FROM daily_gift)",
+                    (identifier,),
+                )
             db.execute(
                 "INSERT INTO attempts VALUES (?,?,?,?,NULL,NULL,NULL)",
-                (identifier, probe, datetime.now(LOCAL).isoformat(), bound),
+                (identifier, probe, now.isoformat(), bound),
             )
             return identifier
 
@@ -138,6 +213,12 @@ class Points:
                 != 1
             ):
                 raise ValueError("回执超出预留或已核销")
+            self._settlements(db)
+            db.execute("INSERT INTO settlements VALUES (?,?)", (identifier, _now().isoformat()))
+            if db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='daily_gift'"
+            ).fetchone():
+                db.execute("UPDATE daily_gift SET used=? WHERE used IS NULL", (identifier,))
 
 
 def _lines(response: httpx.Response) -> Iterator[str]:
@@ -268,9 +349,7 @@ def probe(
                 issusp="0",
             )
         else:
-            args = {
-                "question": f"基金001532在{day}的单位净值, 仅列代码、净值日期、单位净值及单位"
-            }
+            args = {"question": f"基金001532在{day}的单位净值, 仅列代码、净值日期、单位净值及单位"}
     elif operation == "price":
         name = "market_call_tool"
         args = {
@@ -282,7 +361,7 @@ def probe(
         args = {"question": QUESTIONS[operation], "topK": 1}
     else:
         raise ValueError("不支持的抽查")
-    identifier = ledger.reserve(operation, verified_bound)
+    identifier = ledger.reserve(operation, verified_bound, live=True)
     payload = {
         "jsonrpc": "2.0",
         "id": identifier,
