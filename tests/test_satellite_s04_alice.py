@@ -11,8 +11,14 @@ from investor_core import wind_alice as alice
 
 
 @pytest.fixture
-def ledger(tmp_path):
-    return alice.Points.create(tmp_path / "points.sqlite", 300)
+def ledger(tmp_path, monkeypatch):
+    from datetime import datetime
+
+    now = datetime(2026, 1, 5, 14, tzinfo=alice.LOCAL)
+    monkeypatch.setattr(alice, "_now", lambda: now)
+    book = alice.Points.create(tmp_path / "points.sqlite", 300)
+    book.observe_gift(300, now, now.replace(hour=23, minute=59, second=59))
+    return book
 
 
 def test_grant_lifetime(tmp_path, ledger):
@@ -278,3 +284,92 @@ def test_date_admission(ledger, isolated, case):
             verified_bound=None if case == "unknown" else 1,
         )
     assert not calls and ledger.status()["calls"] == 0
+
+
+def test_missing_grant_blocks_dispatch(tmp_path, isolated):
+    calls = isolated(lambda _: httpx.Response(403))
+    book = alice.Points.create(tmp_path / "points.sqlite", 300)
+    with pytest.raises(ValueError):
+        alice.probe(book, "price", verified_bound=1)
+    assert not calls and not book.status()["calls"]
+
+
+def test_shared_grant_expiry_and_recheck(tmp_path, isolated, monkeypatch):
+    from datetime import datetime, timedelta
+
+    now = datetime(2026, 1, 5, 14, tzinfo=alice.LOCAL)
+    monkeypatch.setattr(alice, "_now", lambda: now)
+    calls = isolated(lambda _: httpx.Response(403))
+    path = tmp_path / "points.sqlite"
+    book = alice.Points.create(path, 300)
+    expiry = now.replace(hour=23, minute=59, second=59)
+    book.observe_gift(8, now, expiry)
+    with pytest.raises(ValueError):
+        alice.probe(book, "price", verified_bound=9)
+    assert not calls
+    with pytest.raises(ValueError):
+        alice.probe(book, "price", verified_bound=8)
+    assert len(calls) == 1
+    identifier = book.pending()["id"]
+    with pytest.raises(ValueError):
+        book.observe_gift(300, now, expiry)
+    book.reconcile(identifier, 7, "b" * 64)
+    book = alice.Points(path)
+    with pytest.raises(ValueError):
+        alice.probe(book, "price", verified_bound=1)
+    with pytest.raises(ValueError):
+        book.observe_gift(300, now, expiry)
+    now += timedelta(minutes=1)
+    book.observe_gift(1, now, expiry)
+    now = expiry
+    with pytest.raises(ValueError):
+        alice.probe(book, "price", verified_bound=1)
+    now += timedelta(hours=9)
+    with pytest.raises(ValueError):
+        alice.probe(book, "price", verified_bound=1)
+    book.observe_gift(300, now, expiry + timedelta(days=1))
+    with pytest.raises(ValueError):
+        alice.probe(book, "price", verified_bound=294)
+    assert book.status()["available"] == 293
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("bad", ["naive", "future", "tomorrow", "negative", "floating", "unknown"])
+def test_bad_gift(tmp_path, bad):
+    from datetime import timedelta
+
+    book = alice.Points.create(tmp_path / "points.sqlite", 300)
+    now = alice._now()
+    end = now.replace(hour=23, minute=59, second=59, microsecond=0)
+    stamp = {"naive": now.replace(tzinfo=None), "future": now + timedelta(hours=1)}.get(bad, now)
+    if bad == "tomorrow":
+        end += timedelta(days=1)
+    with pytest.raises(ValueError):
+        book.observe_gift(
+            {"negative": -1, "floating": 1.5, "unknown": None}.get(bad, 300), stamp, end
+        )
+
+
+def test_pre_settlement_snapshot_is_stale(monkeypatch, tmp_path):
+    from datetime import datetime, timedelta
+
+    now = datetime(2026, 1, 5, 14, tzinfo=alice.LOCAL)
+    monkeypatch.setattr(alice, "_now", lambda: now)
+    path = tmp_path / "points.sqlite"
+    book = alice.Points.create(path, 300)
+    expiry = now.replace(hour=23, minute=59, second=59)
+    book.observe_gift(8, now, expiry)
+    first = book.reserve("price", 8, live=True)
+    stale = now + timedelta(seconds=1)
+    now += timedelta(seconds=5)
+    book.finish(first, True)
+    book.reconcile(first, 8, "b" * 64)
+    reopened = alice.Points(path)
+    for observed in (stale, now):
+        with pytest.raises(ValueError):
+            reopened.observe_gift(8, observed, expiry)
+    assert reopened.status()["gift_limit"] == 0
+    now += timedelta(seconds=1)
+    reopened.observe_gift(0, now, expiry)
+    with pytest.raises(ValueError):
+        reopened.reserve("price", 1, live=True)
