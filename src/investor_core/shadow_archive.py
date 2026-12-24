@@ -4,12 +4,23 @@ from __future__ import annotations
 
 import json
 import re
-from urllib.parse import parse_qsl, urlsplit
+from copy import deepcopy
 
 from investor_core.personal_brief import Json
+from investor_core.satellite_value import report as render_report
+from investor_core.shadow_contract import (
+    CODE,
+    DAY,
+    DENIED,
+    SOURCE,
+    day,
+    number,
+    primitive,
+    registered_source,
+    source_request,
+    stamp,
+)
 from investor_core.shadow_forward import check_payload
-
-DENIED = "未核实的公开研究归档结构或来源, 已阻止外传"
 
 # Keys are journal roles, not a global vocabulary. In particular only a decision
 # may contain simulated orders, and each must have the locked signal shape.
@@ -186,9 +197,6 @@ labels net_cny price_only_cny source style""",
 )
 fields("exit_reviews", "day delta end")
 
-CODE = r"[0-9]{6}"
-DAY = r"20[0-9]{2}-[0-9]{2}-[0-9]{2}"
-SOURCE = rf"(?:catalog|fixture|(?:sina|sohu|profile|eastmoney|tencent)-{CODE}|top-{CODE}-{DAY})"
 MAPS = {
     "sources": (SOURCE, "provider"),
     "directions": (CODE, "direction"),
@@ -206,20 +214,76 @@ MAPS = {
     "points": (DAY, "rows"),
     "views": (CODE, "daily_views"),
     "daily_views": (DAY, "prices"),
-    "prices": (DAY, "scalar"),
-    "reinvest": (DAY, "scalar"),
-    "verified": (DAY, "scalar"),
-    "evidence": (DAY, "scalar"),
-    "basket": (r"[0-9]{1,6}", "scalar"),
-    "previous": (r"[0-9]{1,6}", "scalar"),
-    "public_watch": (CODE, "scalar"),
-    "decision_days": (CODE, "scalar"),
-    "invalid": (CODE, "scalar"),
-    "retained": (CODE, "scalar"),
-    "basis_gaps": (CODE, "scalar"),
-    "satellite_blocks": (CODE, "scalar"),
-    "gaps": (rf"{SOURCE}|{CODE}", "scalar"),
-    "excluded": (CODE, "scalar"),
+    "prices": (DAY, "public_number"),
+    "reinvest": (DAY, "public_number"),
+    "verified": (DAY, "evidence_id"),
+    "evidence": (DAY, "evidence_id"),
+    "basket": (r"[0-9]{1,6}", "public_number"),
+    "previous": (r"[0-9]{1,6}", "public_number"),
+    "public_watch": (CODE, "trading_day"),
+    "decision_days": (CODE, "trading_day"),
+    "invalid": (CODE, "trading_day"),
+    "retained": (CODE, "trading_day"),
+    "basis_gaps": (CODE, "trading_day"),
+    "satellite_blocks": (CODE, "public_reason"),
+    "gaps": (rf"{SOURCE}|{CODE}", "public_reason"),
+    "excluded": (CODE, "public_reason"),
+}
+# Lists are a declared container kind, not a way to smuggle a collection
+# into a scalar slot. Some result roles are an intentional union (e.g. cash).
+LIST_ROLES = {
+    "actions",
+    "all",
+    "alternatives",
+    "blocked",
+    "blocked_orders",
+    "calendar_conflicts",
+    "calendar_gaps",
+    "cash",
+    "conflicts",
+    "coverage",
+    "coverage_gaps",
+    "dates",
+    "days",
+    "days_to_double",
+    "due",
+    "dynamic",
+    "entry",
+    "events",
+    "exit",
+    "exit_reviews",
+    "exits",
+    "funds",
+    "gaps",
+    "holidays",
+    "independent",
+    "items",
+    "labels",
+    "leaders",
+    "ledger",
+    "missed",
+    "missing",
+    "modes",
+    "new",
+    "no_action",
+    "observations",
+    "offer",
+    "on_time_public_days",
+    "ongoing",
+    "orders",
+    "priority",
+    "regular",
+    "rows",
+    "runs",
+    "sequence",
+    "signals",
+    "sources",
+    "staged",
+    "trading_day",
+    "unavailable_requests",
+    "weekly_cases",
+    "window",
+    "windows",
 }
 EMPTY = {
     "context",
@@ -234,37 +298,9 @@ EMPTY = {
     "suitability",
     "external_flows",
 }
-SINA = "quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData"
-PROVIDERS = {
-    SINA: "symbol scale ma datalen",
-    "q.stock.sohu.com/hisHq": "code start end order period rt stat",
-    "fund.eastmoney.com/js/fundcode_search.js": "",
-    "fundf10.eastmoney.com/FundArchivesDatas.aspx": "type code topline year month",
-    "push2his.eastmoney.com/api/qt/stock/kline/get": "secid klt fqt beg end lmt fields1 fields2",
-    "web.ifzq.gtimg.cn/appstock/app/fqkline/get": "param",
-    "feed.invalid": "",  # Reserved, non-routable normalized test feed.
-}
-
-
 def provider(value: Json) -> str:
-    if not isinstance(value.get("url"), str):
-        raise ValueError(DENIED)
-    url = urlsplit(value["url"])
-    route = url.netloc + url.path
-    allowed = PROVIDERS.get(route)
-    if re.fullmatch(r"fundf10\.eastmoney\.com/jbgk_[0-9]{6}\.html", route):
-        allowed = ""
-    if (
-        url.scheme != "https"
-        or url.fragment
-        or allowed is None
-        or any(
-            k not in allowed.split() or not re.fullmatch(r"[A-Za-z0-9_,.]+", v)
-            for k, v in parse_qsl(url.query, keep_blank_values=True, strict_parsing=True)
-        )
-    ):
-        raise ValueError(DENIED)
-    return url.netloc
+    route, _ = source_request(value)
+    return route.split("/", 1)[0]
 
 
 def unique_fields(pairs: list[tuple[str, object]]) -> Json:
@@ -286,14 +322,6 @@ PUBLIC_STATUS = (
     "未知",
     "待核",
 )
-QUOTE_FIELDS = {
-    "sina": ("quotes.sina.cn", "symbol"),
-    "sohu": ("q.stock.sohu.com", "code"),
-    "eastmoney": ("push2his.eastmoney.com", "secid"),
-    "tencent": ("web.ifzq.gtimg.cn", "param"),
-}
-
-
 def channel_terms(value: Json) -> None:
     """Terms come from outside the journal. Never accept a free-text receipt."""
     for key, item in value.items():
@@ -324,34 +352,21 @@ def channel_terms(value: Json) -> None:
             raise ValueError(DENIED)
 
 
-def quote_source(key: str, spec: Json) -> None:
-    host = provider(spec)
-    if key == "fixture" and host == "feed.invalid":
-        return
-    kind, _, code = key.partition("-")
-    if kind not in QUOTE_FIELDS or not re.fullmatch(CODE, code):
-        raise ValueError(DENIED)
-    expected_host, field = QUOTE_FIELDS[kind]
-    pairs = parse_qsl(urlsplit(spec["url"]).query, strict_parsing=True)
-    params = dict(pairs)
-    if len(params) != len(pairs):
-        raise ValueError(DENIED)
-    symbol = ("sh" if code.startswith("5") else "sz") + code
-    expected = {
-        "sina": symbol,
-        "sohu": "cn_" + code,
-        "eastmoney": ("1." if symbol.startswith("sh") else "0.") + code,
-        "tencent": symbol + ",day,,,20,",
-    }
-    if host != expected_host or params.get(field) != expected[kind]:
-        raise ValueError(DENIED)
-
-
 def check_quotes(series: Json, code: str, registered: set[str]) -> None:
     if series.get("code") != code or not isinstance(series.get("rows"), list):
         raise ValueError(DENIED)
     for row in series["rows"]:
-        if not isinstance(row, dict) or not row.get("source"):
+        if (
+            not isinstance(row, dict)
+            or not row.get("source")
+            or not day(row.get("day"))
+            or not stamp(row.get("known_at"))
+            or not number(row.get("price"))
+            or float(row["price"]) <= 0
+            or ("amount" in row and row["amount"] is not None and (
+                not number(row["amount"]) or float(row["amount"]) < 0
+            ))
+        ):
             raise ValueError(DENIED)
         for key in ("source", "amount_source"):
             if key in row:
@@ -366,14 +381,16 @@ def checked_sources(raw: Json) -> set[str]:
     """Each raw observation needs a matching source in its own evidence packet."""
     current: set[str] = set()
     for key, spec in raw["sources"].items():
-        if key == "fixture" or key.partition("-")[0] in QUOTE_FIELDS:
-            quote_source(key, spec)
+        if registered_source(key, spec):
             current.add(key)
     for code, series in raw["paths"].items():
         check_quotes(series, code, current)
     for instrument in [*raw.get("funds", []), raw.get("original")]:
-        if instrument and instrument.get("source") not in raw["sources"]:
-            raise ValueError(DENIED)
+        if instrument:
+            source = instrument.get("source")
+            code = instrument.get("code")
+            if source not in raw["sources"] or source not in ("fixture", "profile-" + str(code)):
+                raise ValueError(DENIED)
     return current
 
 
@@ -385,6 +402,8 @@ def inspect(role: str, value: object) -> None:
             raise ValueError(DENIED)
         channel_terms(value)
     if isinstance(value, list):
+        if role not in LIST_ROLES:
+            raise ValueError(DENIED)
         for item in value:
             inspect(role, item)
     elif isinstance(value, dict):
@@ -425,6 +444,8 @@ def inspect(role: str, value: object) -> None:
                 child = "instrument" if role == "raw" else "decision"
             elif key == "paths" and role != "raw":
                 child = "routes"
+            elif role == "directory" and key == "previous":
+                child = "trading_day"
             elif role == "count" and key == "excluded":
                 if not all(
                     isinstance(n, int)
@@ -445,11 +466,24 @@ def inspect(role: str, value: object) -> None:
                     raise ValueError(DENIED)
                 continue
             inspect(child, item)
-    elif isinstance(value, str) and (
-        value.lstrip().startswith(("{", "[", '"'))
-        or re.search(r"订单号|交易流水号|客户编号|确认份额|实付金额", value)
-    ):
-        raise ValueError(DENIED)
+    else:
+        primitive(role, value)
+
+
+def checked_report(value: Json) -> None:
+    """Presentation is derived, not an open note field in the archive.
+
+    Keep every original report byte and version. Reject mismatches rather than
+    silently rewriting old evidence under a different renderer.
+    """
+    try:
+        result = value["result"]
+        expected = deepcopy(result)
+        render_report(expected, value["state"])
+        if any(expected[k] != result[k] for k in ("display_text", "weekly_text")):
+            raise ValueError(DENIED)
+    except (KeyError, TypeError, ArithmeticError, ValueError, IndexError):
+        raise ValueError(DENIED) from None
 
 
 def validate_file(name: str, content: str, sources: set[str] | None = None) -> bool:
@@ -524,7 +558,8 @@ def validate_file(name: str, content: str, sources: set[str] | None = None) -> b
     else:
         role = folder
         if not re.fullmatch(
-            rf"book/(?:(?:reports|records|snapshots)/[a-f0-9]{{24}}|series/{CODE}/{DAY}|continuity/(?:first|restored))\.json",
+            rf"book/(?:(?:reports|records|snapshots)/[a-f0-9]{{24}}"
+            rf"|series/{CODE}/{DAY}|continuity/(?:first|restored))\.json",
             name,
         ):
             raise ValueError(DENIED)
@@ -538,8 +573,45 @@ def validate_file(name: str, content: str, sources: set[str] | None = None) -> b
     elif role == "series":
         check_quotes(value, name.split("/")[2], sources or set())
     elif role == "records":
+        checked_report(value)
         state = value["state"]
         for key in ("marks", "fills", "price_observations"):
             for code, points in state.get(key, {}).items():
                 check_quotes({"code": code, "rows": list(points.values())}, code, sources or set())
     return True
+
+
+def public_archive(files: dict[str, str], *, allow_fixture: bool = False) -> dict[str, str]:
+    """Single export admission for an entire immutable journal packet.
+
+    Bind generated presentation to records, so even an interrupted first
+    report cannot become an unattested outbound note.
+    """
+    sources: set[str] = set()
+    accepted = {
+        name: files[name]
+        for name in sorted(files, key=lambda n: not n.startswith("book/snapshots/"))
+        if validate_file(name, files[name], sources)
+    }
+    bound: dict[str, Json] = {}
+    for name, content in accepted.items():
+        if not allow_fixture and (
+            (name == "book/initial.json" and json.loads(content).get("account") == "fixture")
+            or (
+                name.startswith("book/snapshots/")
+                and "fixture" in json.loads(content)["raw"]["sources"]
+            )
+        ):
+            raise ValueError(DENIED)
+        if name.startswith("book/records/"):
+            result = json.loads(content)["result"]
+            report_name = "book/reports/" + result["record"].replace(chr(92), "/").split("/")[-1]
+            if report_name in bound:
+                raise ValueError(DENIED)
+            bound[report_name] = result
+    reports = {name for name in accepted if name.startswith("book/reports/")}
+    if reports != set(bound) or any(
+        json.loads(accepted[name]) != result for name, result in bound.items()
+    ):
+        raise ValueError(DENIED)
+    return accepted
