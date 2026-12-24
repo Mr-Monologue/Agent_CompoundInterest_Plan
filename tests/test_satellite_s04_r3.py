@@ -100,3 +100,30 @@ def test_archive_boundary(tmp_path, advance, increment, kind):
         with pytest.raises(ValueError, match="阻止外传"):
             write()
         assert store.writes == original
+
+
+def test_quote_archive_accepts_public_excerpt():
+    import json
+    from pathlib import Path
+
+    from investor_core.shadow_archive import validate_file
+
+    path = Path(__file__).parent / "fixtures" / "s02_public_20261222.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data.pop("excerpt_of")
+    name = "book/snapshots/" + "a" * 24 + ".json"
+    assert validate_file(name, json.dumps({"raw": data}))
+
+
+def test_unknown_series_cannot_borrow_previous_registry(tmp_path, advance):
+    from investor_core.personal_advice import save_once
+
+    root = tmp_path / "book"
+    advance(root, packet(0))
+    store = Memory()
+    seed(store, root)
+    with pytest.raises(ValueError, match="阻止外传"), checkout(store) as book:
+        series = packet(1)["paths"]["900003"]
+        series["rows"][-1]["source"] = "sohu-900003"
+        save_once(book / "series" / "900003" / "2025-07-02.json", series)
+    assert len(store.writes) == 1
