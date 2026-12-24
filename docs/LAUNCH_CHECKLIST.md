@@ -2663,3 +2663,21 @@ Wind 实际接入|未验证|无已鉴权只读工具、账户许可与核准计�
 **7. 数据与行为影响**　仅限公开研究出口、测试、治理记录及仓库外隔离副本。WARNING：可归档不证明日历完整或价格可比，缺日不补。未改冻结参数、交易、实盘配置、账本、持仓、计划或生产周报，未上传私人数据。生产状态 UNKNOWN。#241 只读核对仍开放。
 
 **8. 下一步及授权**　沿用 S04 最小接入约定，凭据仅由受保护环境注入。按需继续，无需工程转审。缺少现成权限时不自行采购、扩权或部署。不启动常驻任务、晋级或 S05。
+
+<a id="s04-wind-free"></a>
+
+#### 阶段名称：Task S04 Wind Alice 免费额度接入｜阶段状态：进行中
+
+Owner 批准在现有 300 免费积分内开展只读验证，禁止充值、现金支出和扩权。先核查账户与计费、缓存许可，再验证 ETF 行情和成交额、基金净值、交易日历。独立记录积分，禁止跨月重置、自动重试或在丢账后重建。私有版本存储并行评估，保持 R4 归档及真实前瞻门禁。
+
+**接入依据与运行限制**
+
+- [Wind 市场官方说明](https://market.windalice.com/skill.md) 指定 [官方 MCP 实现 4.0.0](https://github.com/Wind-Alice/AliceMarket/blob/6834eea7a216091cb91aa5bc013cc4e5d9ee262f/skills/wind-mcp-skill/scripts/mcp.mjs)。使用固定 HTTPS 网关 mcp.windalice.com/vserver_wind_tools/mcp/，Bearer 仅由运行环境提供。旧版市场清单还列出分资产端点，本次只使用上述官方客户端的统一网关。禁止端点覆盖、跳转、自动更新及自动充值。
+- 当前聊天云环境通过 Vault 网络密钥绑定 WIND_API_KEY，限 mcp.windalice.com，原值不含 Bearer 前缀。先检查绑定就绪，再运行 `python -m investor_core.wind_alice`。该命令仅发 tools/list，输出两项能力布尔值，不能证明标的权限。未配置时拒绝运行。2026-12-24 不携带密钥的目录请求得到 HTTP 401，仅证明网关可达。
+- [Wind 官方计量说明](https://www.wind.com.cn/mobile/News/NewsDetail/zh.html?id=749352A149E0AB05322EE6719568B888&lang=ON2002) 按成功工具调用及具体规则扣分，一问可触发多次。活动套餐不能证明当前免费账户的权限、上限或缓存权。真实取数前须核对免费余额、无付费超额和自动充值、单次积分上界与回执来源。未知时停用金融工具，不持久化或缓存返回内容。
+- 计量独立于 shadow_wind 的人民币分账本。仅在核实后由受保护宿主绑定 INVESTOR_WIND_LICENSE=read-only、INVESTOR_WIND_PLAN=free-only 和 INVESTOR_WIND_LEDGER（仓库外唯一持久绝对路径）。首次明确开账 Points.create，额度取已核实可用积分与 300 较小值。已有账使用 Points，丢失时停用。SQLite 需单宿主可靠锁，禁止多机各建副本、放对象存储并发改写或按月重置。probe 按已核实正上界预留，每次只允许一个未核销请求，成功或失败都需用匹配的官方账单核销。超时不重试，中断或超额保持阻断。账本只保存调用类型、时间、请求标识、状态、积分及回执摘要。服务端硬限额和其他客户端消耗仍需单独核对。
+- 已实现固定 ETF 单标的行情探针和三类工具检索。先检索确认 512800.SH 收盘价及成交额字段与单位，再核实 001532 单位净值和上交所日历的实际工具参数。仅凭检索结果不计数据验证。未完成许可核验、规范化和独立比对前不进入策略或真实前瞻。离线模拟及已有数据、存储专项 44 通过，独审新增提前核销、零预留两例先失败后通过。
+
+**私有版本存储可行方案**
+
+优先复用既有私有服务。候选为 [Cloud Storage XML 单对象 PUT](https://docs.cloud.google.com/storage/docs/xml-api/put-object-upload) 及 [Object Versioning](https://docs.cloud.google.com/storage/docs/object-versioning)，需私有对象、版本保留、短期身份、精确对象授权与受保护网络路径。正式采用前须在空白测试对象验证强 ETag、条件首建、并发冲突、历史版本可恢复、身份刷新和费用。版本及请求可能计费，未开通、未授权、未写入。研究归档和积分账本分离。两个真实独立会话验收仍待完成。
