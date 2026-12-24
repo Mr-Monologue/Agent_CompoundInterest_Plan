@@ -10,12 +10,14 @@ import uuid
 from collections.abc import Iterator
 from contextlib import closing
 from datetime import date, datetime
+from decimal import Decimal
 from pathlib import Path
 
 import httpx
 
 from investor_core.personal_brief import Json
 from investor_core.personal_discovery import LOCAL
+from investor_core.shadow_quality import compare
 
 ENDPOINT = "https://mcp.windalice.com/vserver_wind_tools/mcp/"
 FUND_ENDPOINT = "https://mcp.windalice.com/vserver_fund_data/mcp/"
@@ -375,6 +377,118 @@ def probe(
         return result
     finally:
         ledger.finish(identifier, ok)
+
+
+def _daily_values(result: Json, day: date) -> tuple[str, str | None]:
+    """Parse a single 512800.SH day bound to the request by the MCP response ID."""
+    try:
+        (part,) = result["content"]
+        if part["type"] != "text":
+            raise ValueError
+        document = json.loads(part["text"])
+        if document.get("error"):
+            raise ValueError
+        table = document["data"]
+        names = [col["name"].upper() for col in table["columns"]]
+        (values,) = table["rows"]
+        if len(set(names)) != len(names) or not isinstance(values, list):
+            raise ValueError
+        row = dict(zip(names, values, strict=True))
+        if any(
+            value not in ("512800.SH", "512800")
+            for container in (document, table, row)
+            for key, value in container.items()
+            if key.upper() in ("WINDCODE", "WIND_CODE", "CODE", "SYMBOL")
+        ):
+            raise ValueError
+        if not re.fullmatch(day.isoformat() + r"(?:[ T]00:00:00(?:\.0+)?)?", row["TIME"]):
+            raise ValueError
+
+        def positive(field: str) -> Decimal:
+            value = str(row[field])
+            if not re.fullmatch(r"[0-9]{1,16}(?:\.[0-9]{1,10})?", value):
+                raise ValueError
+            number = Decimal(value)
+            if number <= 0:
+                raise ValueError
+            return number
+
+        low, high = positive("LOW"), positive("HIGH")
+        close, average = positive("MATCH"), positive("AVPRICE")
+        if not all(low <= v <= high for v in (close, positive("OPEN"), average)):
+            raise ValueError
+        turnover, volume = positive("TURNOVER"), positive("VOLUME")
+        # AVPRICE is displayed with provider-specific rounding precision.
+        precision = Decimal(1).scaleb(int(average.as_tuple().exponent))
+        if abs(turnover / volume - average) > precision / 2:
+            raise ValueError
+        declarations = [
+            value
+            for container in (document, table)
+            for key, value in container.items()
+            if key.lower() == "unit" and value is not None
+        ]
+        units = [
+            value
+            for entry in declarations
+            if isinstance(entry, dict)
+            for field, value in entry.items()
+            if field.upper() == "TURNOVER"
+        ]
+        units.extend(
+            col["unit"]
+            for col in table["columns"]
+            if col["name"].upper() == "TURNOVER" and "unit" in col
+        )
+        confirmed = (
+            bool(units)
+            and all(isinstance(entry, dict) for entry in declarations)
+            and all(unit in ("元", "人民币元", "CNY") for unit in units)
+        )
+        return str(close), str(turnover) if confirmed else None
+    except (ArithmeticError, AttributeError, KeyError, TypeError, ValueError):
+        raise ValueError("Wind 日线结构、日期或数值无法核实") from None
+
+
+def check_etf_day(
+    ledger: Points, day: date, public: list[Json], *, verified_bound: int | None = None
+) -> Json:
+    """One on-demand in-memory comparison. Never archive or replace a decision."""
+    result = probe(ledger, "etf_daily", day=day, verified_bound=verified_bound)
+    now = _now()
+    close, amount = _daily_values(result, day)
+    rows = [
+        r
+        for r in public
+        if r.get("code") == "512800"
+        and r.get("day") == str(day)
+        and r.get("source") in ("sina", "eastmoney", "sohu")
+        and (r.get("field"), r.get("basis")) in (("close", "ETF_PRICE_ONLY"), ("amount", "CNY"))
+    ]
+    for field, basis, value in (("close", "ETF_PRICE_ONLY", close), ("amount", "CNY", amount)):
+        if value is not None:
+            rows.append(
+                dict(
+                    code="512800",
+                    day=str(day),
+                    source="Wind",
+                    field=field,
+                    basis=basis,
+                    value=value,
+                    known_at=now.isoformat(),
+                )
+            )
+    review = compare(rows, now)
+    return dict(
+        code="512800",
+        day=str(day),
+        known_at=now.isoformat(),
+        close=close,
+        amount_cny=amount,
+        checks=review["checks"],
+        rejected=review["rejected"],
+        conflicts=review["conflicts"],
+    )
 
 
 if __name__ == "__main__":
