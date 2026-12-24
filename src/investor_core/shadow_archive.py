@@ -231,14 +231,60 @@ MAPS = {
 }
 # Lists are a declared container kind, not a way to smuggle a collection
 # into a scalar slot. Some result roles are an intentional union (e.g. cash).
-LIST_ROLES = frozenset(
-    """actions all alternatives blocked blocked_orders calendar_conflicts calendar_gaps
-cash conflicts coverage coverage_gaps dates days days_to_double due dynamic entry events
-exit exit_reviews exits funds gaps holidays independent items labels leaders ledger missed
-missing modes new no_action observations offer on_time_public_days ongoing orders priority
-regular rows runs sequence signals sources staged trading_day unavailable_requests weekly_cases
-window windows""".split()
-)
+LIST_ROLES = {
+    "actions",
+    "all",
+    "alternatives",
+    "blocked",
+    "blocked_orders",
+    "calendar_conflicts",
+    "calendar_gaps",
+    "cash",
+    "conflicts",
+    "coverage",
+    "coverage_gaps",
+    "dates",
+    "days",
+    "days_to_double",
+    "due",
+    "dynamic",
+    "entry",
+    "events",
+    "exit",
+    "exit_reviews",
+    "exits",
+    "funds",
+    "gaps",
+    "holidays",
+    "independent",
+    "items",
+    "labels",
+    "leaders",
+    "ledger",
+    "missed",
+    "missing",
+    "modes",
+    "new",
+    "no_action",
+    "observations",
+    "offer",
+    "on_time_public_days",
+    "ongoing",
+    "orders",
+    "priority",
+    "regular",
+    "rows",
+    "runs",
+    "sequence",
+    "signals",
+    "sources",
+    "staged",
+    "trading_day",
+    "unavailable_requests",
+    "weekly_cases",
+    "window",
+    "windows",
+}
 EMPTY = {
     "context",
     "held",

@@ -111,14 +111,33 @@ def mutate(raw, kind):
     return data
 
 
-KINDS = (
-    "digest digest_type digest_missing time date_impossible time_missing time_no_zone "
-    "query query_encoded query_duplicate query_range query_extra query_missing catalog_role "
-    "profile_identity "
-    "holdings_identity source_role point_amount point_price_type point_price_value "
-    "point_stamp_array "
-    "point_missing_day raw_time_type raw_number map_value"
-).split()
+KINDS = [
+    "digest",
+    "digest_type",
+    "digest_missing",
+    "time",
+    "date_impossible",
+    "time_missing",
+    "time_no_zone",
+    "query",
+    "query_encoded",
+    "query_duplicate",
+    "query_range",
+    "query_extra",
+    "query_missing",
+    "catalog_role",
+    "profile_identity",
+    "holdings_identity",
+    "source_role",
+    "point_amount",
+    "point_price_type",
+    "point_price_value",
+    "point_stamp_array",
+    "point_missing_day",
+    "raw_time_type",
+    "raw_number",
+    "map_value",
+]
 
 
 @pytest.mark.parametrize("kind", KINDS)
