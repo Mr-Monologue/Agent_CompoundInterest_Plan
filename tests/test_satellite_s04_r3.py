@@ -80,8 +80,9 @@ def test_archive_boundary(tmp_path, advance, increment, kind):
         if kind in ("unrelated", "valid"):
             symbol = "sz900003" if kind == "valid" else "sz900004"
             raw["sources"]["sina-900003"] = {
-                "url": URL + "?symbol=" + symbol,
+                "url": URL + "?symbol=" + symbol + "&scale=240&ma=no&datalen=120",
                 "retrieved_at": raw["captured_at"],
+                "sha256": "a" * 64,  # artificial public receipt digest
             }
 
     def write():

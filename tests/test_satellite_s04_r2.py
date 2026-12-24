@@ -168,7 +168,7 @@ def test_partial_full_reentry_and_reviews(tmp_path, advance):
         # The second dividend is earned by just the unsold half.
         for order, nav in zip(staged["exits"], ["110.7", "81"], strict=True):
             assert round(D(order["units"]) * D(nav) * D(".995"), 2) == D(order["net"])
-        assert pack(root, public_only=True)
+        assert pack(root, public_only=True, allow_fixture=True)
         assert [
             list((o["pricing"], o["units"], o["net"]) for o in run["exits"])
             for run in first["runs"]

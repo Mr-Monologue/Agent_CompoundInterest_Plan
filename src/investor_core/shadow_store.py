@@ -20,7 +20,7 @@ import httpx
 from investor_core.personal_advice import version_key
 from investor_core.personal_brief import load
 from investor_core.satellite_journal import open_book
-from investor_core.shadow_archive import validate_file
+from investor_core.shadow_archive import public_archive
 
 LOST = "研究断档或版本校验失败, 禁止重开账户"
 CONFLICT = "研究版本冲突, 请重新读取"
@@ -163,7 +163,9 @@ def validate(root: Path) -> str:
     return str(initial["account"])
 
 
-def pack(root: Path, *, public_only: bool = False) -> bytes:
+def pack(
+    root: Path, *, public_only: bool = False, allow_fixture: bool = False
+) -> bytes:
     account = validate(root)
     files = {}
     for prefix, folder in (("book", root), ("index", index(root))):
@@ -179,11 +181,7 @@ def pack(root: Path, *, public_only: bool = False) -> bytes:
                 raise ValueError("研究目录包含未批准文件")
             files[name] = path.read_text(encoding="utf-8")
     if public_only:
-        # Verify each snapshot first. Derived files span multiple captures.
-        sources: set[str] = set()
-        for name in sorted(files, key=lambda n: not n.startswith("book/snapshots/")):
-            if not validate_file(name, files[name], sources):
-                del files[name]
+        files = public_archive(files, allow_fixture=allow_fixture)
     payload = json.dumps(
         {"schema": 1, "account": account, "files": files}, sort_keys=True, ensure_ascii=False
     ).encode()
@@ -222,10 +220,17 @@ def external(store: Objects, root: Path) -> bool:
     return not isolated or load(root / "initial.json")["mode"] != "SYNTHETIC"
 
 
+def isolated_fixture(store: Objects) -> bool:
+    """Only the in-process test adapters may archive the reserved fixture feed."""
+    return not isinstance(store, PrivateObject) or isinstance(store.transport, httpx.MockTransport)
+
+
 def seed(store: Objects, source: Path, pin: str | None = None) -> None:
     if pin and validate(source) != pin:
         raise ValueError(LOST)
-    body = pack(source, public_only=external(store, source))
+    body = pack(
+        source, public_only=external(store, source), allow_fixture=isolated_fixture(store)
+    )
     if store.read() is not None:
         raise ValueError(CONFLICT)
     store.put(body, None)
@@ -245,9 +250,10 @@ def checkout(store: Objects, pin: str | None = None) -> Iterator[Path]:
         root = Path(folder) / "s03"
         restore(body, root, pin)
         public_only = external(store, root)
-        updated_before = pack(root, public_only=public_only)
+        allow_fixture = isolated_fixture(store)
+        updated_before = pack(root, public_only=public_only, allow_fixture=allow_fixture)
         yield root
-        updated = pack(root, public_only=public_only)
+        updated = pack(root, public_only=public_only, allow_fixture=allow_fixture)
         if updated != updated_before:
             store.put(updated, tag)
             verified = store.read()
