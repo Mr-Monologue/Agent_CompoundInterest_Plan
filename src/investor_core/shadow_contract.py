@@ -14,7 +14,7 @@ from datetime import date, datetime, time
 from decimal import Decimal
 from urllib.parse import parse_qsl, urlsplit
 
-from investor_core.shadow_quality import SSE
+from investor_core.shadow_quality import SSE_NOTICES
 
 DENIED = "未核实的公开研究归档结构或来源, 已阻止外传"
 CODE = r"[0-9]{6}"
@@ -331,7 +331,8 @@ PRICE_BASES = ("TOTAL_RETURN", "UNIT_NAV", "ETF_PRICE_ONLY")
 fields("data_version", exact(*PRICE_BASES))
 fields("basis", public_text)
 fields(
-    "calendar_basis", exact(SSE, "沪深 300 ETF 有报价的交易日, 未取得独立交易所日历", "样本交易日")
+    "calendar_basis",
+    exact(*SSE_NOTICES.values(), "沪深 300 ETF 有报价的交易日, 未取得独立交易所日历", "样本交易日"),
 )
 fields("currency", exact("CNY"))
 fields("calendar", exact("CN"))

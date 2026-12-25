@@ -42,24 +42,24 @@ FIELDS = (
 SSE = "https://www.sse.com.cn/disclosure/dealinstruc/closed/c/c_20251222_10802510.shtml"
 
 
+# Official annual notices. Weekends are handled separately by session checks.
+SSE_NOTICES = {
+    2026: SSE,
+    2027: "https://www.sse.com.cn/disclosure/announcement/general/c/c_20261223_10841920.shtml",
+}
+CLOSURES = {
+    2026: ((1, 1, 3), (2, 15, 23), (4, 4, 6), (5, 1, 5), (6, 19, 21), (9, 25, 27), (10, 1, 7)),
+    2027: ((1, 1, 3), (2, 5, 13), (4, 3, 5), (5, 1, 5), (6, 9, 9), (9, 15, 15), (10, 1, 7)),
+}
+
+
 def calendar(end: date) -> Json:
-    # SSE notice of 2025-12-22. No inference about other years or venues.
-    if end.year != 2026:
-        return {"source": None, "holidays": []}
     return {
-        "source": SSE,
+        "source": SSE_NOTICES.get(end.year),
         "holidays": [
-            str(date(2026, m, i))
-            for m, a, b in (
-                (1, 1, 3),
-                (2, 15, 23),
-                (4, 4, 6),
-                (5, 1, 5),
-                (6, 19, 21),
-                (9, 25, 27),
-                (10, 1, 7),
-            )
-            for i in range(a, b + 1)
+            str(date(end.year, month, day))
+            for month, first, last in CLOSURES.get(end.year, ())
+            for day in range(first, last + 1)
         ],
     }
 

@@ -25,7 +25,7 @@ from investor_core.shadow_contract import (
     stamp,
 )
 from investor_core.shadow_forward import check_payload
-from investor_core.shadow_quality import SSE, calendar
+from investor_core.shadow_quality import SSE_NOTICES, calendar
 
 # Keys are journal roles, not a global vocabulary. In particular only a decision
 # may contain simulated orders, and each must have the locked signal shape.
@@ -444,9 +444,9 @@ def checked_sources(raw: Json, history: History | None = None) -> set[str]:
     if not stamp(raw.get("captured_at")) or raw.get("basis") not in PRICE_BASES:
         raise ValueError(DENIED)
     captured = datetime.fromisoformat(raw["captured_at"]).astimezone(LOCAL)
-    if raw.get("calendar_basis") == SSE:
+    if raw.get("calendar_basis") in SSE_NOTICES.values():
         proof = calendar(captured.date())
-        if proof["source"] != SSE or raw.get("holidays") != proof["holidays"]:
+        if proof["source"] != raw["calendar_basis"] or raw.get("holidays") != proof["holidays"]:
             raise ValueError(DENIED)
     current: set[str] = set()
     ranges = {}

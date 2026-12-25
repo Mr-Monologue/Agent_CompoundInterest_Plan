@@ -99,8 +99,7 @@ def test_old_pending_ledger_upgraded_once(tmp_path):
             "reserved INTEGER NOT NULL, actual INTEGER, ok INTEGER, receipt TEXT UNIQUE)"
         )
         db.execute(
-            "INSERT INTO attempts VALUES ('prior','nav','2026-01-01T10:00:00+08:00',"
-            "10,2,1,?)",
+            "INSERT INTO attempts VALUES ('prior','nav','2026-01-01T10:00:00+08:00',10,2,1,?)",
             ("a" * 64,),
         )
         db.execute(
@@ -117,7 +116,8 @@ def test_old_pending_ledger_upgraded_once(tmp_path):
     with closing(sqlite3.connect(path)) as db:
         assert db.execute("PRAGMA user_version").fetchone()[0] == alice.POINT_SCHEMA
         assert db.execute("SELECT actual FROM attempts ORDER BY id").fetchall() == [
-            (600000,), (2000000,)
+            (600000,),
+            (2000000,),
         ]
 
 
@@ -585,3 +585,170 @@ def test_daily_wrong_table_code(ledger, isolated):
     data["data"]["windCode"] = "510880.SH"
     with pytest.raises(ValueError):
         run_daily(ledger, isolated, data)
+
+
+def test_fractional_receipt_and_next_gift(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta
+    from decimal import Decimal as D
+
+    now = datetime(2026, 1, 5, 16, tzinfo=alice.LOCAL)
+    monkeypatch.setattr(alice, "_now", lambda: now)
+    path = tmp_path / "meter.sqlite"
+    book = alice.Points.create(path, 300)
+    first = book.reserve("etf_daily", 300)
+    book.finish(first, True)
+    charged = now + timedelta(seconds=4)
+    now += timedelta(hours=17)
+    book.reconcile(first, D("0.60"), "d" * 64, charged_at=charged)
+    with pytest.raises(ValueError):
+        book.observe_gift(300, charged, charged.replace(hour=23))
+    book.observe_gift(300, now.replace(hour=1), now.replace(hour=23))
+    assert book.status()["gift_limit"] == 299.4
+    with pytest.raises(ValueError):
+        book.reserve("unit_nav", D("299.41"), live=True)
+    next_id = book.reserve("unit_nav", D("299.4"), live=True)
+    assert book.pending()["reserved"] == 299.4
+    book.finish(next_id, True)
+    for value in (0.6, D("NaN"), D("Infinity"), D("-0.2"), D("0.0000001"), D("299.41")):
+        with pytest.raises(ValueError):
+            book.reconcile(next_id, value, "e" * 64)
+    book.reconcile(next_id, D("299.4"), "e" * 64)
+    assert alice.Points(path).status()["spent"] == 300
+
+
+def test_bad_charge_time(ledger):
+    from datetime import timedelta
+
+    first = ledger.reserve("price", 1)
+    ledger.finish(first, True)
+    for t in (
+        alice._now().replace(tzinfo=None),
+        alice._now() - timedelta(seconds=1),
+        alice._now() + timedelta(seconds=1),
+    ):
+        with pytest.raises(ValueError):
+            ledger.reconcile(first, 1, "a" * 64, charged_at=t)
+    assert ledger.status()["pending"] == 1
+
+
+def test_upgrade_transaction_rollback(tmp_path):
+    path = tmp_path / "invalid.sqlite"
+    with sqlite3.connect(path) as db:
+        db.executescript("""
+        CREATE TABLE grant_limit(points INTEGER);
+        INSERT INTO grant_limit VALUES(300);
+        CREATE TABLE attempts(reserved INTEGER,actual INTEGER);
+        INSERT INTO attempts VALUES(1,2);
+        """)
+    with pytest.raises(ValueError):
+        alice.Points(path)
+    assert db.execute("SELECT points FROM grant_limit").fetchone() == (300,)
+    assert db.execute("SELECT * FROM attempts").fetchone() == (1, 2)
+    db.close()
+
+
+def test_v1_cannot_write_legacy_units(tmp_path):
+    path = tmp_path / "v1.sqlite"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.executescript("""
+        CREATE TABLE grant_limit(points INTEGER NOT NULL);
+        INSERT INTO grant_limit VALUES(300000000);
+        CREATE TABLE attempts(id TEXT PRIMARY KEY, probe TEXT, started TEXT,
+            reserved INTEGER NOT NULL, actual INTEGER, ok INTEGER, receipt TEXT UNIQUE);
+        INSERT INTO attempts VALUES ('p','price','2026-01-01T00:00:00+08:00',300000000,NULL,1,NULL);
+        PRAGMA user_version=1;
+        """)
+    book = alice.Points(path)
+    with closing(sqlite3.connect(path)) as db, pytest.raises(sqlite3.OperationalError):
+        db.execute("UPDATE attempts SET actual=1 WHERE id='p'")
+    book.reconcile("p", Decimal("0.60"), "a" * 64)
+    assert alice.Points(path).status()["available"] == 299.4
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "match",
+        "conflict",
+        "date",
+        "code",
+        "unit",
+        "duplicate",
+        "multiple",
+        "nan",
+        "cumulative",
+        "wrong_width",
+        "error",
+        "missing_unit",
+        "hidden",
+    ],
+)
+def test_nested_unit_nav(ledger, isolated, case):
+    from datetime import date
+
+    day = date(2025, 7, 1)
+    cols = [
+        {"name": x, "type": "string"}
+        for x in ("基金简称", "净值日期", "单位净值", "基金代码", "累计净值")
+    ]
+    cols[2]["unit"] = "元"
+    row = ["fixture", "20250701", "1.2300", "001532.OF", "2.3456"]
+    table = {"columns": cols, "rows": [row]}
+    data = {"data": {"data": [table]}, "error": None}
+    if case == "date":
+        row[1] = "20250630"
+    if case == "code":
+        row[3] = "000032.OF"
+    if case == "unit":
+        cols[2]["unit"] = "万元"
+    if case == "duplicate":
+        cols[4]["name"] = "NAV"
+    if case == "multiple":
+        table["rows"].append(row)
+    if case == "nan":
+        row[2] = "NaN"
+    if case == "cumulative":
+        cols[2]["name"] = "复权净值"
+    if case == "wrong_width":
+        row.pop()
+    if case == "error":
+        data["error"] = "should-not-escape"
+    if case == "missing_unit":
+        del cols[2]["unit"]
+    if case == "hidden":
+        data["data"]["windcode"] = "000032.OF"
+
+    def reply(request):
+        body = json.loads(request.content)
+        assert body["params"]["name"] == "get_fund_performance"
+        return httpx.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "result": {"content": [{"type": "text", "text": json.dumps(data)}]},
+            },
+        )
+
+    calls = isolated(reply)
+    public = [
+        dict(
+            code="001532",
+            day=str(day),
+            source="eastmoney",
+            field="nav",
+            basis="UNIT_NAV",
+            known_at="2025-07-02T10:00:00+08:00",
+            value="1.24" if case == "conflict" else "1.23",
+        )
+    ]
+    if case in ("match", "conflict"):
+        report = alice.check_nav_day(ledger, day, public, verified_bound=2)
+        assert report["nav"] == "1.2300"
+        assert report["checks"][0]["status"] == ("一致" if case == "match" else "冲突")
+        assert "fixture" not in json.dumps(report)
+    else:
+        with pytest.raises(ValueError) as exc:
+            alice.check_nav_day(ledger, day, public, verified_bound=2)
+        assert "should-not-escape" not in str(exc.value)
+    assert ledger.status()["pending"] == 1 and len(calls) == 1
