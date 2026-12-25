@@ -2897,3 +2897,40 @@ Wind 净值比对及日历|未验证|真实净值请求返回单行，未提取�
 **7. 影响**　未新开账户，未更改原归档、策略、实盘或真实观察起点。
 
 **8. 接续**　先用独立测试对象验证鉴权、条件首建、旧版拒绝和回滚读取，再迁移原账户，两个独立会话核对索引和账户后单独验收。首个按时、准入、持久回读的真实判断开始计时，缺日不补。
+
+<a id="s04-github-recovery"></a>
+
+#### 阶段名称：Task S04 GitHub 私有归档与真实恢复｜阶段状态：外部受阻
+
+**1. 结论**　真实私有归档、并发保护、历史恢复、正式迁移和首个云环境回读通过。当前任务不能创建第二台独立云环境。需 Owner 新建独立云任务，无需转交研究文件和密钥。不得用本任务重启、子进程、切换目录或伪造会话号替代第二次验收。
+
+**2. 范围**　Owner 取消 GCS，明确授权独立私有仓库 Mr-Monologue/ValueDCA-Research-Archive。仅经原有公开准入的研究包可进入该仓库。业务源码仓库不保存这些数据，禁止外传私人信息、账本数据库、凭据和受限原始缓存。保留 Local 和 HTTPS 实现，未修改研究账户、交易逻辑和冻结参数。
+
+**3. 验收**
+
+验收项|结果|实际验证环境和数据|证据位置|剩余问题
+---|---|---|---|---
+真实连接和写入|通过|云端 Git 和 gh，核对固定仓库 ID、私有性、主分支与权限|私有仓库 s04-acceptance 及 s04-cas|保持私有和现有最小权限
+基线与并发|通过|独立分支，两个写者同基线，后一请求到达服务器前先提交另一版，落后写者失败，胜出内容未变|s04-cas 的 ef3b181、bb9463d、434b1fd|禁止回退、强推、盲合并
+历史恢复及重复写|通过|按 SHA 恢复上述三版，逐字节比较各版公开包，重复提交同内容及重复检出未新增版本|shadow_github.GitHubArchive.read、put|历史读只允许当前线性祖先
+正式账户迁移|通过|隔离存储第 4 版迁至私有 main，open_book 相同，74 个获准研究文件与 7 个历史索引逐字节一致，索引另计|main 首版 90809c9|115 个原始缓存文件按既有准入留在本地，未承诺整个工作目录镜像
+首个真实会话|通过|真实云环境两次自然语言查询，首会话摘要写入，仅首次新增版本|main e4b42e9|仅为首会话
+两个独立云会话|未验证|当前工具仅能控制所选实例，无 list_environments 或 create_remote_task|下方接续步骤|需第二台独立云环境
+Wind 完整行情准入和四周前瞻|未验证|有效观察 0 日|周报|按 Owner 顺序在独立恢复后推进
+回归和静态检查|通过|专项 421 通过。本地沙箱首项异步通信阻塞，停止后移除 Wind 凭据重跑，1332 通过 14 跳过。Ubuntu 1333 通过 13 跳过，Windows 1337 通过 9 跳过，均 2 警告。Ruff、mypy 146 文件、PowerShell 通过|[CI](https://github.com/Mr-Monologue/Agent_CompoundInterest_Plan/actions/runs/51764446324)|跳过项未验证
+
+**4. 真实入口**　已实际执行 `investor-assistant research-brief --question '本周影子投资表现怎么样？'` 两次。回读 2026-12-24 报价 12/12、成交额 3/12，未补记判断，跨会话未验收，提交 SHA 相同。
+
+**5. 交付**　方案批准与代码实现已完成。独审发现压缩头可能夹带非规范信息、Git 地址重写与分支回退竞态，已改为重新生成规范包、检查实际拉取地址、通过 GitHub createCommitOnBranch 的 expectedHeadOid 原子追加单父提交，复审通过。测试与审查已完成。源码合并 已完成，[PR #263](https://github.com/Mr-Monologue/Agent_CompoundInterest_Plan/pull/263) 候选 50ca0d6、受测合并 76922d5、develop 18ffc8b 同树 787695415bc9b8581cce61489d7d45758e2b99fc。发布、本机部署及生产验收均不适用。
+
+**6. 欠项**　阶段内还需验收独立云恢复、数据准入及四周真实观察。外部阻塞为第二个真实云任务。工程负责人负责核对并接续。20 日和 60 日未到期样本按原计划后续跟踪。
+
+**7. 影响**　仅新增私有归档提交和首会话摘要。未删除独立测试分支，未修改 PR #241，未连接 Wind、调整策略、真实交易、部署或开启调度。生产状态 UNKNOWN。
+
+**8. 授权与接续**　既有 S04 工程授权继续，无发布或部署授权。新云任务先核对 AGENTS.md、原清单、远端 feature 和 develop，确认已包含 PR #263，Python 3.11 使用 uv 锁文件。通过 cloud_environment.environment_status 取实际 environment_id 原串，不能用任务别名或自设随机值。使用宿主已有 GitHub 连接，不索要密钥。仅为本次进程设置以下变量。
+
+- INVESTOR_SHADOW_STORE 设为 github://Mr-Monologue/ValueDCA-Research-Archive/main
+- INVESTOR_SHADOW_GENESIS 设为 90809c90b2c506d150b9cb1ebb1ceb7229e63440。以该可信首提交恢复绑定，不从最新版本猜测账户。
+- INVESTOR_SHADOW_SESSION 使用上述宿主标识。不要预设 INVESTOR_SHADOW_ACCEPTED 或 INVESTOR_SHADOW_FEED，不要重新 seed。
+
+先通过 bound_account 和 GitHubArchive.read 读取首版、首会话及最新提交，验证 SHA256、原账户与七条历史索引。对照 continuity/first.json 和当前宿主标识的 SHA256，若相同立即停止跨会话验收。确认独立后执行第 4 节命令两次，验证远端 restored.json、账户一致、重复查询无版本增长。独立验收通过后才允许按原规则设置受保护验收绑定，再推进 Wind 准入。首个按时、准入、持久回读的真实判断开始计时，漏日不补。
