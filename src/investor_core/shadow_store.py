@@ -1,4 +1,4 @@
-"""Private, conditional object writes for complete S03 journals. No Git storage."""
+"""Private, conditional object writes for complete S03 journals."""
 
 from __future__ import annotations
 
@@ -222,6 +222,10 @@ def external(store: Objects, root: Path) -> bool:
 
 def isolated_fixture(store: Objects) -> bool:
     """Only the in-process test adapters may archive the reserved fixture feed."""
+    from investor_core.shadow_github import GitHubArchive
+
+    if isinstance(store, GitHubArchive):
+        return False
     return not isinstance(store, PrivateObject) or isinstance(store.transport, httpx.MockTransport)
 
 

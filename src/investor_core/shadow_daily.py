@@ -12,6 +12,7 @@ from investor_core.personal_advice import save_once
 from investor_core.personal_brief import Json, load
 from investor_core.satellite_journal import DAILY, open_book, run
 from investor_core.satellite_value import NAMES, cases, delta_text
+from investor_core.shadow_github import LOCATION, GitHubArchive, bound_account
 from investor_core.shadow_store import LOST, Local, Objects, PrivateObject, checkout, seed, validate
 
 QUESTIONS = (
@@ -204,12 +205,24 @@ def respond(
         state, _ = open_book(local.resolve())
         return answer(result, query, "本地索引已校验, 跨会话未验证", state)
     pin = os.getenv("INVESTOR_SHADOW_ACCOUNT")
-    remote = location.startswith("https://")
+    if location.startswith("github:") and location != LOCATION:
+        raise ValueError(LOST)
+    remote = location == LOCATION or location.startswith("https://")
     if remote and (personal or quotes):
         raise ValueError("云端仅允许公开研究")
+    anchor = os.getenv("INVESTOR_SHADOW_GENESIS")
+    if location == LOCATION and anchor:
+        original = bound_account(anchor)
+        if pin and pin != original:
+            raise ValueError(LOST)
+        pin = original
     if remote and (not pin or os.getenv("CI") or os.getenv("GITHUB_ACTIONS")):
         raise ValueError("缺少已绑定私有账户或运行环境不符")
-    store: Objects = PrivateObject(location) if remote else Local(Path(location))
+    store: Objects
+    if location == LOCATION:
+        store = GitHubArchive(pin or "")
+    else:
+        store = PrivateObject(location) if remote else Local(Path(location))
     if initialize:
         if not root or not weekly or quotes or personal:
             raise ValueError("仅可从已有研究目录初始化存储并回读周报")
