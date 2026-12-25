@@ -327,3 +327,86 @@ def test_four_week_endpoint_needs_all_sessions():
     assert four_weeks(state, result)["comparison"]["end"] == days[-1]
     result["cutoff"] = days[-2]
     assert four_weeks(state, result)["comparison"] is None
+
+
+@pytest.mark.parametrize(
+    "case", ["ok", "mismatch", "wrong", "absent", "invalid", "duplicate", "partial", "held"]
+)
+def test_turnover_window(case):
+    from investor_core.shadow_quality import fill_turnover_window
+
+    dates = [str(DAY - timedelta(days=i)) for i in range(9, -1, -1)]
+    points = {
+        d: dict(day=d, price="2", source="sina-512800", known_at=STAMP, amount=None) for d in dates
+    }
+    if case == "held":
+        points[dates[0]]["amount"] = "500"
+    bars = [[d, "2", "2", "0", "0%", "1", "3", "10", "0.200"] for d in dates]
+    if case == "mismatch":
+        bars[-1][2] = "3"
+    if case == "invalid":
+        bars[-1][-1] = "NaN"
+    if case == "duplicate":
+        bars.append(bars[-1])
+    if case == "partial":
+        bars.pop()
+
+    class Feed:
+        def __init__(self):
+            self.sources = {}
+
+        def read(self, key, url, params):
+            assert params["code"] == "cn_512800" and params["start"] == "20250616"
+            self.sources[key] = {"retrieved_at": STAMP}
+            return json.dumps(
+                [dict(code="cn_510300" if case == "wrong" else "cn_512800", status=0, hq=bars)]
+            )
+
+    feed = Feed()
+    if case == "absent":
+        feed.sources["sohu-512800"] = {}
+    conflicts = []
+    fill_turnover_window(feed, "512800", points, DAY, conflicts)
+    if case == "ok":
+        assert all(
+            r["amount"] == "2000.000" and r["amount_source"] == "sohu-512800"
+            for r in points.values()
+        )
+    elif case == "held":
+        assert points[dates[0]]["amount"] == "500"
+    else:
+        assert all(r["amount"] is None for r in points.values())
+    assert conflicts == ([str(DAY)] if case == "mismatch" else [dates[0]] if case == "held" else [])
+
+
+def test_complete_prior_window_still_fetches_today(monkeypatch):
+    from datetime import datetime
+
+    from investor_core import shadow_quality as quality
+
+    class Afternoon(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock(STAMP)
+
+    class Feed:
+        def __init__(self):
+            self.errors = {}
+            self.sources = {"eastmoney-512800": {"retrieved_at": STAMP}}
+
+        def read(self, key, url, params):
+            assert key == "eastmoney-512800"
+            return json.dumps(
+                {"data": {"code": "512800", "klines": ["2025-07-01,1,2,3,1,500,7890"]}}
+            )
+
+    monkeypatch.setattr(quality, "datetime", Afternoon)
+    path = {
+        "rows": [
+            dict(day=str(DAY - timedelta(days=n)), amount="10", price="2") for n in range(10, 0, -1)
+        ],
+        "conflicts": [],
+    }
+    quality.supplement(Feed(), {"paths": {"512800": path}}, DAY)
+    assert path["rows"][-1]["day"] == str(DAY)
+    assert path["rows"][-1]["amount"] == "7890"

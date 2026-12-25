@@ -752,3 +752,114 @@ def test_nested_unit_nav(ledger, isolated, case):
             alice.check_nav_day(ledger, day, public, verified_bound=2)
         assert "should-not-escape" not in str(exc.value)
     assert ledger.status()["pending"] == 1 and len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "match",
+        "missing",
+        "duplicate",
+        "outside",
+        "currency",
+        "wrong_date",
+        "cumulative",
+        "wrong_interval",
+        "fund",
+        "unit",
+        "conflict",
+        "invalid",
+        "error",
+        "wrong_code",
+        "single",
+    ],
+)
+def test_dated_series(ledger, isolated, case):
+    days = [alice.date(2025, 7, n) for n in (1, 2)]
+    label = "2025年7月1日至2025年7月2日每日的单位净值"
+    cols = [dict(name=n) for n in ("Wind代码", "证券简称", label, "日期", "单位净值币种")]
+    cols[2]["unit"] = "元"
+    rows = [["001532.OF", "fixture", "1.24", str(d), "人民币元"] for d in reversed(days)]
+    table = dict(columns=cols, rows=rows)
+    if case == "missing":
+        rows.pop()
+    if case == "duplicate":
+        rows.append(rows[0])
+    if case == "currency":
+        rows[0][4] = "美元"
+    if case == "outside":
+        rows[0][3] = "2025-07-03"
+    if case == "wrong_date":
+        cols[3]["name"] = "基金成立日"
+    if case == "cumulative":
+        cols[2]["name"] = "累计单位净值"
+    if case == "wrong_interval":
+        cols[2]["name"] = label.replace("7月1日", "6月1日")
+    if case == "fund":
+        rows[1][0] = "000032.OF"
+    if case == "unit":
+        cols[2]["unit"] = "万元"
+    if case == "invalid":
+        rows[0][2] = "NaN"
+    if case == "error":
+        table["error"] = "fixture"
+    if case == "wrong_code":
+        table["windcode"] = "000032.OF"
+
+    def reply(request):
+        body = json.loads(request.content)
+        params = body["params"]
+        assert params["name"] == "get_fund_performance"
+        assert "逐日历史单位净值" in params["arguments"]["question"]
+        text = json.dumps({"data": {"data": [table]}})
+        return httpx.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "result": {"content": [{"type": "text", "text": text}]},
+            },
+        )
+
+    calls = isolated(reply)
+    public = [
+        dict(
+            code="001532",
+            day=str(d),
+            basis="UNIT_NAV",
+            field="nav",
+            source="eastmoney",
+            known_at="2025-07-03T20:00:00+08:00",
+            value="1.25" if case == "conflict" else "1.24",
+        )
+        for d in days
+    ]
+    if case == "single":
+        public.pop()
+    if case in ("match", "conflict", "single"):
+        report = alice.check_nav_series(ledger, days, public, verified_bound=2)
+        assert [x["status"] for x in report["checks"]] == {
+            "match": ["一致"] * 2,
+            "conflict": ["冲突"] * 2,
+            "single": ["一致", "单源警告"],
+        }[case]
+        assert "fixture" not in json.dumps(report)
+    else:
+        with pytest.raises(ValueError):
+            alice.check_nav_series(ledger, days, public, verified_bound=2)
+    assert len(calls) == 1 and ledger.status()["pending"] == 1
+
+
+def test_series_bad_range_before_call(ledger, isolated):
+    calls = isolated(lambda _: pytest.fail("network"))
+    first = alice.date(2025, 1, 1)
+    for days in (
+        [],
+        [first],
+        [first, first],
+        [first, alice.date(2025, 2, 1)],
+        [first, alice.date(2026, 1, 5)],
+    ):
+        with pytest.raises(ValueError):
+            alice.check_nav_series(ledger, days, [], verified_bound=2)
+    assert not calls and ledger.status()["calls"] == 0

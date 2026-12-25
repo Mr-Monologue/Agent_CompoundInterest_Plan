@@ -10,6 +10,8 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal as D
 from typing import Any
 
+import httpx
+
 from investor_core.personal_brief import Json
 from investor_core.personal_discovery import LOCAL
 from investor_core.research_brief import PublicResearch
@@ -230,6 +232,14 @@ def supplement(feed: Any, packet: Json, end: date) -> None:
             points[d].get("amount") is not None for d in sorted(points)[-10:]
         ):
             return
+        fill_turnover_window(feed, code, points, end, path["conflicts"])
+        if (
+            str(end) in points
+            and len(points) >= 10
+            and all(points[d].get("amount") is not None for d in sorted(points)[-10:])
+        ):
+            path["rows"] = [points[d] for d in sorted(points)]
+            return
         key = "eastmoney-" + code
         try:
             raw = feed.read(
@@ -322,3 +332,77 @@ def supplement(feed: Any, packet: Json, end: date) -> None:
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         list(pool.map(read, packet["paths"]))
+
+
+def fill_turnover_window(
+    feed: Any, code: str, points: dict[str, Json], end: date, conflicts: list[str]
+) -> None:
+    """One shorter Sohu window when the long history was unavailable. Never patch a subset."""
+    key = "sohu-" + code
+    days = sorted(points)[-10:]
+    start = end - timedelta(days=15)
+    if (
+        key in feed.sources
+        or len(days) != 10
+        or days[-1] != str(end)
+        or days[0] < str(start)
+        or conflicts
+        or all(points[d].get("amount") is not None for d in days)
+    ):
+        return
+    try:
+        raw = feed.read(
+            key,
+            "https://q.stock.sohu.com/hisHq",
+            {
+                "code": "cn_" + code,
+                "start": start.strftime("%Y%m%d"),
+                "end": end.strftime("%Y%m%d"),
+                "stat": "0",
+                "order": "D",
+                "period": "d",
+                "rt": "json",
+            },
+        )
+        (result,) = json.loads(raw)
+        if result["code"] != "cn_" + code or result["status"] != 0:
+            return
+        stamp = feed.sources[key]["retrieved_at"]
+        known = clock(stamp)
+        if known.date() != end or known.hour < 15:
+            return
+        bars = {r[0]: r for r in result["hq"]}
+        if len(bars) != len(result["hq"]) or sorted(bars)[-10:] != days:
+            return
+        changes = {}
+        for day in days:
+            bar = bars[day]
+            price = D(bar[2])
+            amount = D(bar[8]) * 10000
+            if not amount.is_finite() or amount <= 0 or not price.is_finite() or price <= 0:
+                return
+            prev = points[day]
+            if price != D(prev["price"]) or (
+                prev.get("amount") is not None and D(prev["amount"]) != amount
+            ):
+                conflicts.append(day)
+                return
+            if prev.get("amount") is None:
+                changes[day] = {
+                    **prev,
+                    "amount": str(amount),
+                    "amount_source": key,
+                    "known_at": max(clock(prev["known_at"]), known).isoformat(),
+                }
+        points.update(changes)
+    except (
+        ArithmeticError,
+        AttributeError,
+        IndexError,
+        KeyError,
+        TypeError,
+        ValueError,
+        OSError,
+        httpx.HTTPError,
+    ):
+        return
