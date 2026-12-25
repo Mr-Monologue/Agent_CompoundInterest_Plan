@@ -29,7 +29,7 @@ QUESTIONS = {
 }
 MAX_POINTS = 300
 POINT_SCALE = 1_000_000
-POINT_SCHEMA = 1
+POINT_SCHEMA = 2
 PointValue = int | Decimal
 
 
@@ -69,6 +69,10 @@ class Points:
             version = db.execute("PRAGMA user_version").fetchone()[0]
             if version == 0:
                 self._upgrade(db)
+            if version in (0, 1):
+                # Old clients interpret writes as whole points. Keep only a read-only view.
+                db.execute("ALTER TABLE attempts RENAME TO point_attempts")
+                self._mark_schema(db)
             elif version != POINT_SCHEMA:
                 raise ValueError("积分账本版本不支持")
             self._balance(db)
@@ -89,6 +93,10 @@ class Points:
             ).fetchone():
                 raise ValueError("旧积分账本含非整数或异常金额")
             db.execute(f"UPDATE {table} SET {column}={column}*?", (POINT_SCALE,))
+
+    @staticmethod
+    def _mark_schema(db: sqlite3.Connection) -> None:
+        db.execute("CREATE VIEW attempts AS SELECT * FROM point_attempts")
         db.execute(f"PRAGMA user_version={POINT_SCHEMA}")
 
     @classmethod
@@ -102,10 +110,10 @@ class Points:
             db.execute("CREATE TABLE grant_limit(points INTEGER NOT NULL)")
             db.execute("INSERT INTO grant_limit VALUES (?)", (units,))
             db.execute(
-                "CREATE TABLE attempts(id TEXT PRIMARY KEY, probe TEXT, started TEXT, "
+                "CREATE TABLE point_attempts(id TEXT PRIMARY KEY, probe TEXT, started TEXT, "
                 "reserved INTEGER NOT NULL, actual INTEGER, ok INTEGER, receipt TEXT UNIQUE)"
             )
-            db.execute(f"PRAGMA user_version={POINT_SCHEMA}")
+            cls._mark_schema(db)
         return cls(path)
 
     @staticmethod
@@ -117,7 +125,17 @@ class Points:
             "COALESCE(SUM(CASE WHEN actual IS NULL THEN reserved END),0), "
             "COUNT(*) - COUNT(actual) FROM attempts"
         ).fetchone()
-        if not 0 <= ceiling <= MAX_POINTS * POINT_SCALE or not 0 <= used + held <= ceiling:
+        if (
+            type(ceiling) is not int
+            or not 0 <= ceiling <= MAX_POINTS * POINT_SCALE
+            or not 0 <= used + held <= ceiling
+            or db.execute(
+                "SELECT 1 FROM attempts WHERE typeof(reserved)!='integer' "
+                "OR reserved NOT BETWEEN 1 AND ? OR (actual IS NOT NULL AND "
+                "(typeof(actual)!='integer' OR actual NOT BETWEEN 0 AND reserved))",
+                (ceiling,),
+            ).fetchone()
+        ):
             raise ValueError("积分账本异常")
         return ceiling - used - held, held, pending
 
@@ -234,7 +252,7 @@ class Points:
                     (identifier,),
                 )
             db.execute(
-                "INSERT INTO attempts VALUES (?,?,?,?,NULL,NULL,NULL)",
+                "INSERT INTO point_attempts VALUES (?,?,?,?,NULL,NULL,NULL)",
                 (identifier, probe, now.isoformat(), units),
             )
             return identifier
@@ -243,24 +261,43 @@ class Points:
         with closing(sqlite3.connect(self.uri, uri=True)) as db, db:
             if (
                 db.execute(
-                    "UPDATE attempts SET ok=? WHERE id=? AND ok IS NULL", (int(ok), identifier)
+                    "UPDATE point_attempts SET ok=? WHERE id=? AND ok IS NULL",
+                    (int(ok), identifier),
                 ).rowcount
                 != 1
             ):
                 raise ValueError("请求状态异常")
 
-    def reconcile(self, identifier: str, actual: PointValue, receipt_digest: str) -> None:
+    def reconcile(
+        self,
+        identifier: str,
+        actual: PointValue,
+        receipt_digest: str,
+        *,
+        charged_at: datetime | None = None,
+    ) -> None:
         """Use only a matched billing receipt, never the tool payload or balance guess."""
         units = _units(actual)
-        if (
-            len(receipt_digest) != 64
-            or not set(receipt_digest) <= set("0123456789abcdef")
-        ):
+        if len(receipt_digest) != 64 or not set(receipt_digest) <= set("0123456789abcdef"):
             raise ValueError("回执无效")
         with closing(sqlite3.connect(self.uri, uri=True)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            settled = _now()
+            if charged_at is not None:
+                row = db.execute(
+                    "SELECT started FROM attempts WHERE id=?", (identifier,)
+                ).fetchone()
+                if (
+                    not row
+                    or not isinstance(charged_at, datetime)
+                    or charged_at.utcoffset() is None
+                    or not (datetime.fromisoformat(row[0]) <= charged_at <= settled)
+                ):
+                    raise ValueError("账单时间无效")
+                settled = charged_at.astimezone(LOCAL)
             if (
                 db.execute(
-                    "UPDATE attempts SET actual=?, receipt=? WHERE id=? AND actual IS NULL "
+                    "UPDATE point_attempts SET actual=?, receipt=? WHERE id=? AND actual IS NULL "
                     "AND ok IS NOT NULL AND reserved>=?",
                     (units, receipt_digest, identifier, units),
                 ).rowcount
@@ -268,7 +305,7 @@ class Points:
             ):
                 raise ValueError("回执超出预留或已核销")
             self._settlements(db)
-            db.execute("INSERT INTO settlements VALUES (?,?)", (identifier, _now().isoformat()))
+            db.execute("INSERT INTO settlements VALUES (?,?)", (identifier, settled.isoformat()))
             if db.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='daily_gift'"
             ).fetchone():
@@ -541,6 +578,97 @@ def check_etf_day(
         known_at=now.isoformat(),
         close=close,
         amount_cny=amount,
+        checks=review["checks"],
+        rejected=review["rejected"],
+        conflicts=review["conflicts"],
+    )
+
+
+def _unit_nav(result: Json, day: date) -> str:
+    """Allowlist one dated, explicitly denominated NAV. Never expose provider text."""
+    try:
+        (part,) = result["content"]
+        if part["type"] != "text":
+            raise ValueError
+        document = json.loads(part["text"], parse_float=Decimal)
+        envelope = document["data"]
+        (table,) = envelope["data"]
+        (row,) = table["rows"]
+        if not isinstance(row, list):
+            raise ValueError
+        columns = table["columns"]
+        names = [col["name"].strip().upper() for col in columns]
+        if len(set(names)) != len(names):
+            raise ValueError
+        values = dict(zip(names, row, strict=True))
+        codes = {"基金代码", "证券代码", "代码", "WINDCODE", "WIND_CODE", "CODE", "SYMBOL"}
+        days = {"净值日期", "净值日", "日期", "交易日期", "NAV_DATE", "TRADE_DT", "DATE", "TIME"}
+        fields = {"单位净值", "基金单位净值", "NAV", "UNIT_NAV", "F_NAV_UNIT"}
+        (nav,) = fields.intersection(values)
+        (stamp,) = days.intersection(values)
+        if not codes.intersection(values):
+            raise ValueError
+        for container in (document, envelope, table, values):
+            if container.get("error") or any(
+                v not in ("001532", "001532.OF") for k, v in container.items() if k.upper() in codes
+            ):
+                raise ValueError
+        if not re.fullmatch(
+            rf"(?:{day.isoformat()}|{day:%Y%m%d})(?:[ T]00:00:00(?:\.0+)?)?", str(values[stamp])
+        ):
+            raise ValueError
+        unit = columns[names.index(nav)].get("unit")
+        accepted = ("元", "人民币元", "元/份", "CNY")
+        if unit not in accepted:
+            raise ValueError
+        for container in (document, envelope, table):
+            extra = container.get("unit")
+            if extra is not None and (
+                not isinstance(extra, dict)
+                or any(u not in accepted for k, u in extra.items() if k.upper() in fields)
+            ):
+                raise ValueError
+        number = str(values[nav])
+        if not re.fullmatch(r"[0-9]{1,10}(?:\.[0-9]{1,10})?", number) or Decimal(number) <= 0:
+            raise ValueError
+        return number
+    except (ArithmeticError, AttributeError, IndexError, KeyError, TypeError, ValueError):
+        raise ValueError("单位净值标的、日期、数值或单位无法核实") from None
+
+
+def check_nav_day(
+    ledger: Points, day: date, public: list[Json], *, verified_bound: PointValue | None = None
+) -> Json:
+    """Compare in memory only, with retrieval time as the earliest proven knowledge."""
+    result = probe(ledger, "unit_nav", day=day, verified_bound=verified_bound)
+    now = _now()
+    nav = _unit_nav(result, day)
+    rows = [
+        r
+        for r in public
+        if r.get("code") == "001532"
+        and r.get("day") == str(day)
+        and r.get("source") == "eastmoney"
+        and r.get("field") == "nav"
+        and r.get("basis") == "UNIT_NAV"
+    ]
+    rows.append(
+        dict(
+            code="001532",
+            day=str(day),
+            source="Wind",
+            field="nav",
+            basis="UNIT_NAV",
+            value=nav,
+            known_at=now.isoformat(),
+        )
+    )
+    review = compare(rows, now)
+    return dict(
+        code="001532",
+        day=str(day),
+        known_at=now.isoformat(),
+        nav=nav,
         checks=review["checks"],
         rejected=review["rejected"],
         conflicts=review["conflicts"],

@@ -189,3 +189,43 @@ def test_retained_quote_requires_identical_committed_row(tmp_path, advance, chan
     else:
         update()
         assert len(store.writes) == len(before) + 1
+
+
+@pytest.mark.parametrize("mode", ["valid", "wrong_year", "tampered"])
+def test_2027_sse_snapshot(tmp_path, mode):
+    proof = calendar(date(2027, 1, 4))
+    assert proof["source"] and "10841920" in proof["source"]
+    holidays = set(proof["holidays"])
+    assert {
+        "2027-01-01",
+        "2027-02-05",
+        "2027-02-13",
+        "2027-04-05",
+        "2027-05-05",
+        "2027-06-09",
+        "2027-09-15",
+        "2027-10-07",
+    } <= holidays
+    assert not {"2027-01-04", "2027-02-15", "2027-10-08"} & holidays
+    assert calendar(date(2028, 1, 1))["source"] is None
+    raw = excerpt()
+    raw.update(
+        captured_at="2027-01-04T18:00:00+08:00",
+        calendar_basis=proof["source"],
+        holidays=proof["holidays"],
+    )
+    if mode == "wrong_year":
+        raw["calendar_basis"] = calendar(date(2026, 1, 1))["source"]
+    if mode == "tampered":
+        raw["holidays"].remove("2027-01-01")
+    root = tmp_path / "research"
+    setup(root, "a" * 32)
+    snapshot(root, raw)
+    store = Memory()
+    if mode == "valid":
+        seed(store, root)
+        assert len(store.writes) == 1
+    else:
+        with pytest.raises(ValueError):
+            seed(store, root)
+        assert not store.writes
