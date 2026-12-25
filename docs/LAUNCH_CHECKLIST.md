@@ -2934,3 +2934,33 @@ Wind 完整行情准入和四周前瞻|未验证|有效观察 0 日|周报|按 O
 - INVESTOR_SHADOW_SESSION 使用上述宿主标识。不要预设 INVESTOR_SHADOW_ACCEPTED 或 INVESTOR_SHADOW_FEED，不要重新 seed。
 
 先通过 bound_account 和 GitHubArchive.read 读取首版、首会话及最新提交，验证 SHA256、原账户与七条历史索引。对照 continuity/first.json 和当前宿主标识的 SHA256，若相同立即停止跨会话验收。确认独立后执行第 4 节命令两次，验证远端 restored.json、账户一致、重复查询无版本增长。独立验收通过后才允许按原规则设置受保护验收绑定，再推进 Wind 准入。首个按时、准入、持久回读的真实判断开始计时，漏日不补。
+
+<a id="s04-second-cloud"></a>
+
+#### 阶段名称：Task S04 第二云会话恢复与 Wind 准入｜阶段状态：外部受阻
+
+**1. 结论**　2026-12-25 真实跨云会话恢复通过，替代[上节](#s04-github-recovery)的第二会话待办。Wind 目录可读，当前宿主未挂载原积分账本，行情未准入，四周观察尚未开始。
+
+**2. 范围**　按原登记步骤，在第二个独立云任务的 /workspace/repo 核对 feature f205f9f、develop 18ffc8b 均包含 PR #263 核心提交 50ca0d6。使用 uv 锁文件及 Python 3.11.18。保持研究账户、积分上限和观察条件。
+
+**3. 验收**
+
+验收项|结果|实际验证环境和数据|证据位置|剩余问题
+---|---|---|---|---
+绑定及历史恢复|通过|bound_account 固定首版，GitHubArchive.read 逐版校验载荷 SHA256、账户、open_book 和七条索引原字节，查询前最新即首会话|私有 main 90809c9、e4b42e9|仅公开准入包
+独立会话|通过|宿主 environment_status 返回的 environment_id 原串 SHA256 与 first.json 不同，首次查询前无 restored.json，远端回读其账户及新摘要相符|私有 main 272eb6bf59f041cb2288db1a97312c0a3366067f，唯一父提交 e4b42e9|未重开或 seed
+重复查询|通过|未设置 ACCEPTED 和 FEED 时查询两次，首次追加一版，第二次无增长。验收后仅在进程内绑定原账户第三次回读，提交、账户状态和七条索引均不变|同上，continuity/restored.json|无
+Wind 目录|通过|统一网关两项能力，基金目录 HTTP 200 共 10 项。get_fund_performance 仅接收 question，支持净值序列，get_fund_kline 支持成交额|官方 MCP 两端点 tools/list|目录未证实返回行净值日期及金额单位
+Wind 行情准入|未通过|本宿主无 INVESTOR_WIND_LEDGER 绑定，工作区未找到原积分账本，第三笔待核销。上次净值行仍为成立日|[既有约束](#s04-wind-free)及上文真实复核|缺费用、字段、日历和存储许可证据
+四周前瞻|未验证|真实有效 0 日，归档周报报价 12/12、成交额 3/12，缺可核实的事前定投计划|shadow_forward.admit、原周报|不得追补
+隔离回归|通过|移除 Wind 凭据，pytest 110 项通过|tests/test_satellite_s04_{github,alice,store,data}.py|不证明真实行情
+
+**4. 入口**　按上节设置进程变量，执行 investor-assistant research-brief --question '本周影子投资表现怎么样？'。验收绑定后显示“私有对象跨会话已验收”，回读 2026-12-24 记录，无有效交易样本。
+
+**5. 交付**　方案批准、代码实现、测试与审查、源码合并已完成，沿用 PR #263 及其双平台 CI。本次仅自审更新清单。版本发布、本机部署、生产验收不适用。
+
+**6. 欠项**　外部需原单宿主积分账本和第三笔官方消费凭证。工程负责人随后核销并核实赠分、免费限制、单次上界、数据权利、净值日期、成交额单位、日历、完整覆盖及事前计划。20 日和 60 日未到期评价仍后置。
+
+**7. 影响**　仅向私有归档追加恢复证明。未调用 Wind tools/call，未缓存行情、充值、改变投资规则或写入交易、持仓、计划。生产状态 UNKNOWN。
+
+**8. 接续**　优先在原积分账本所在云任务同步 feature，沿用上节固定首版和真实宿主，先验证已验收版本及后继线性关系、两条不同宿主摘要和原账户，再按进程绑定 INVESTOR_SHADOW_ACCEPTED。不得重复首次验收或覆盖恢复证明。仅在原账本路径已核实且受保护绑定后执行 `python -c 'import os,pathlib; from investor_core.wind_alice import Points; p=Points(pathlib.Path(os.environ["INVESTOR_WIND_LEDGER"])); print(p.pending() is not None)'`。禁止重建或并行复制账本。待核销与准入通过后才提供受保护 FEED，按首个按时、合规、持久回读的真实判断计时。当前无后台观察进程。S04 工程授权持续至 develop，未开启调度、发布或部署。
