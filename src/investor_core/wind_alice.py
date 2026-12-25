@@ -21,7 +21,11 @@ from investor_core.shadow_quality import compare
 
 ENDPOINT = "https://mcp.windalice.com/vserver_wind_tools/mcp/"
 FUND_ENDPOINT = "https://mcp.windalice.com/vserver_fund_data/mcp/"
-FUND_READS = {"etf_daily": "get_fund_kline", "unit_nav": "get_fund_performance"}
+FUND_READS = {
+    "etf_daily": "get_fund_kline",
+    "unit_nav": "get_fund_performance",
+    "nav_series": "get_fund_performance",
+}
 QUESTIONS = {
     "etf": "银行ETF 512800.SH 最近已收盘交易日的收盘价和成交额, 含日期、币种及单位",
     "nav": "公募基金 001532 最近已披露的单位净值和净值日期",
@@ -413,6 +417,7 @@ def probe(
     *,
     verified_bound: PointValue | None = None,
     day: date | None = None,
+    start: date | None = None,
 ) -> Json:
     """Run one approved read after free-only entitlement and upper bound verification."""
     key = _credential()
@@ -425,14 +430,34 @@ def probe(
         or Points(Path(binding)).uri != ledger.uri
     ):
         raise PermissionError("未确认免费只读权限或积分账本")
+    if start is not None and operation != "nav_series":
+        raise ValueError("仅净值序列支持起始日")
     if operation not in FUND_READS and day is not None:
         raise ValueError("此项不支持指定日期")
     args: Json
     if operation in FUND_READS:
-        if type(day) is not date or day >= datetime.now(LOCAL).date():
+        if operation == "nav_series":
+            now = _now()
+            if (
+                type(start) is not date
+                or type(day) is not date
+                or not 1 <= (day - start).days <= 6
+                or day > now.date()
+                or (day == now.date() and now.hour < 15)
+            ):
+                raise ValueError("净值窗口须为已收盘的两至七个自然日")
+        elif type(day) is not date or day >= datetime.now(LOCAL).date():
             raise ValueError("仅允许指定已结束的自然日")
         name = FUND_READS[operation]
-        if operation == "etf_daily":
+        if operation == "nav_series" and start is not None and day is not None:
+            args = {
+                "question": (
+                    f"请按交易日返回001532.OF从{_cn_day(start)}至{_cn_day(day)}逐日历史单位净值时间序列,"
+                    "日期作行,列为基金代码、净值日期、单位净值(元/份),每个净值日独立一行。"
+                    "不要最新快照、成立日期或累计净值。"
+                )
+            }
+        elif operation == "etf_daily":
             # Fund K-lines default to forward adjustment and include suspended days.
             args = dict(
                 windcode="512800.SH",
@@ -594,46 +619,50 @@ def _unit_nav(result: Json, day: date) -> str:
         envelope = document["data"]
         (table,) = envelope["data"]
         (row,) = table["rows"]
-        if not isinstance(row, list):
-            raise ValueError
-        columns = table["columns"]
-        names = [col["name"].strip().upper() for col in columns]
-        if len(set(names)) != len(names):
-            raise ValueError
-        values = dict(zip(names, row, strict=True))
-        codes = {"基金代码", "证券代码", "代码", "WINDCODE", "WIND_CODE", "CODE", "SYMBOL"}
-        days = {"净值日期", "净值日", "日期", "交易日期", "NAV_DATE", "TRADE_DT", "DATE", "TIME"}
-        fields = {"单位净值", "基金单位净值", "NAV", "UNIT_NAV", "F_NAV_UNIT"}
-        (nav,) = fields.intersection(values)
-        (stamp,) = days.intersection(values)
-        if not codes.intersection(values):
-            raise ValueError
-        for container in (document, envelope, table, values):
-            if container.get("error") or any(
-                v not in ("001532", "001532.OF") for k, v in container.items() if k.upper() in codes
-            ):
-                raise ValueError
-        if not re.fullmatch(
-            rf"(?:{day.isoformat()}|{day:%Y%m%d})(?:[ T]00:00:00(?:\.0+)?)?", str(values[stamp])
-        ):
-            raise ValueError
-        unit = columns[names.index(nav)].get("unit")
-        accepted = ("元", "人民币元", "元/份", "CNY")
-        if unit not in accepted:
-            raise ValueError
-        for container in (document, envelope, table):
-            extra = container.get("unit")
-            if extra is not None and (
-                not isinstance(extra, dict)
-                or any(u not in accepted for k, u in extra.items() if k.upper() in fields)
-            ):
-                raise ValueError
-        number = str(values[nav])
-        if not re.fullmatch(r"[0-9]{1,10}(?:\.[0-9]{1,10})?", number) or Decimal(number) <= 0:
-            raise ValueError
-        return number
+        return _nav_row(document, envelope, table, row, day)
     except (ArithmeticError, AttributeError, IndexError, KeyError, TypeError, ValueError):
         raise ValueError("单位净值标的、日期、数值或单位无法核实") from None
+
+
+def _nav_row(document: Json, envelope: Json, table: Json, row: list[object], day: date) -> str:
+    if not isinstance(row, list):
+        raise ValueError
+    columns = table["columns"]
+    names = [col["name"].strip().upper() for col in columns]
+    if len(set(names)) != len(names):
+        raise ValueError
+    values = dict(zip(names, row, strict=True))
+    codes = {"WIND代码", "基金代码", "证券代码", "代码", "WINDCODE", "WIND_CODE", "CODE", "SYMBOL"}
+    days = {"净值日期", "净值日", "日期", "交易日期", "NAV_DATE", "TRADE_DT", "DATE", "TIME"}
+    fields = {"单位净值", "基金单位净值", "NAV", "UNIT_NAV", "F_NAV_UNIT"}
+    (nav,) = fields.intersection(values)
+    (stamp,) = days.intersection(values)
+    if not codes.intersection(values):
+        raise ValueError
+    for container in (document, envelope, table, values):
+        if container.get("error") or any(
+            v not in ("001532", "001532.OF") for k, v in container.items() if k.upper() in codes
+        ):
+            raise ValueError
+    if not re.fullmatch(
+        rf"(?:{day.isoformat()}|{day:%Y%m%d})(?:[ T]00:00:00(?:\.0+)?)?", str(values[stamp])
+    ):
+        raise ValueError
+    unit = columns[names.index(nav)].get("unit")
+    accepted = ("元", "人民币元", "元/份", "CNY")
+    if unit not in accepted:
+        raise ValueError
+    for container in (document, envelope, table):
+        extra = container.get("unit")
+        if extra is not None and (
+            not isinstance(extra, dict)
+            or any(u not in accepted for k, u in extra.items() if k.upper() in fields)
+        ):
+            raise ValueError
+    number = str(values[nav])
+    if not re.fullmatch(r"[0-9]{1,10}(?:\.[0-9]{1,10})?", number) or Decimal(number) <= 0:
+        raise ValueError
+    return number
 
 
 def check_nav_day(
@@ -673,6 +702,97 @@ def check_nav_day(
         rejected=review["rejected"],
         conflicts=review["conflicts"],
     )
+
+
+def _cn_day(day: date) -> str:
+    return f"{day.year}年{day.month}月{day.day}日"
+
+
+def check_nav_series(
+    ledger: Points,
+    days: list[date],
+    public: list[Json],
+    *,
+    verified_bound: PointValue | None = None,
+) -> Json:
+    """One metered request for an explicit set of expected sessions. No raw cache."""
+    if len(days) < 2 or any(type(d) is not date for d in days) or days != sorted(set(days)):
+        raise ValueError("须按交易日顺序提供不重复的日期")
+    result = probe(ledger, "nav_series", start=days[0], day=days[-1], verified_bound=verified_bound)
+    now = _now()
+    expected = {str(d): d for d in days}
+    try:
+        (part,) = result["content"]
+        if part["type"] != "text":
+            raise ValueError
+        document = json.loads(part["text"], parse_float=Decimal)
+        envelope = document["data"]
+        (table,) = envelope["data"]
+        cols = table["columns"]
+        names = [c["name"].strip().upper() for c in cols]
+
+        def stamp(d: date) -> str:
+            return rf"{d.year}年0?{d.month}月0?{d.day}日"
+
+        label = rf"{stamp(days[0])}至{stamp(days[-1])}每日的单位净值"
+        (nav,) = [n for n in names if n == "单位净值" or re.fullmatch(label, n)]
+        (code,) = set(names) & {"WIND代码", "代码", "基金代码", "证券代码", "WINDCODE", "WIND_CODE"}
+        (day_col,) = set(names) & {"日期", "净值日期", "交易日期"}
+        if (
+            len(set(names)) != len(names)
+            or set(names) - {code, nav, day_col, "证券简称", "基金简称", "单位净值币种"}
+            or not isinstance(table["rows"], list)
+        ):
+            raise ValueError
+        for layer in (document, envelope, table):
+            units = layer.get("unit")
+            if units is not None and (
+                not isinstance(units, dict)
+                or units.get(nav, "元") not in ("元", "人民币元", "元/份", "CNY")
+            ):
+                raise ValueError
+        cols[names.index(nav)] = {**cols[names.index(nav)], "name": "单位净值"}
+        cols[names.index(code)] = {**cols[names.index(code)], "name": "基金代码"}
+        observed = {}
+        for row in table["rows"]:
+            if not isinstance(row, list):
+                raise ValueError
+            values = dict(zip(names, row, strict=True))
+            day = values[day_col]
+            if (
+                day not in expected
+                or day in observed
+                or values.get("单位净值币种", "人民币元") not in ("人民币元", "CNY", "人民币")
+            ):
+                raise ValueError
+            observed[day] = _nav_row(document, envelope, table, row, expected[day])
+        if observed.keys() != expected.keys():
+            raise ValueError
+    except (ValueError, KeyError, TypeError, AttributeError, IndexError):
+        raise ValueError("净值序列的日期、标的、单位或数值未通过核验") from None
+    rows = [
+        r
+        for r in public
+        if r.get("source") == "eastmoney"
+        and r.get("field") == "nav"
+        and r.get("basis") == "UNIT_NAV"
+        and r.get("code") == "001532"
+        and r.get("day") in expected
+    ]
+    rows.extend(
+        dict(
+            code="001532",
+            day=d,
+            source="Wind",
+            basis="UNIT_NAV",
+            field="nav",
+            known_at=now.isoformat(),
+            value=n,
+        )
+        for d, n in observed.items()
+    )
+    report = compare(rows, now)
+    return {k: report[k] for k in ("checks", "conflicts", "rejected")}
 
 
 if __name__ == "__main__":
