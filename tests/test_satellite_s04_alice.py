@@ -3,6 +3,8 @@
 import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from decimal import Decimal
 
 import httpx
 import pytest
@@ -67,6 +69,74 @@ def test_concurrent(ledger):
     with ThreadPoolExecutor(4) as pool:
         assert len(list(filter(None, pool.map(run, range(8))))) == 1
     assert ledger.status()["held"] == 200
+
+
+def test_fractional_receipts_and_bounds(ledger):
+    first = ledger.reserve("price", 300)
+    ledger.finish(first, True)
+    with pytest.raises(ValueError):
+        ledger.reconcile(first, Decimal("0.0000001"), "a" * 64)
+    ledger.reconcile(first, Decimal("0.6"), "a" * 64)
+    assert ledger.status()["verified"] == 0.6
+    assert ledger.status()["available"] == 299.4
+    with pytest.raises(ValueError):
+        ledger.reserve("nav", Decimal("299.400001"))
+    for i in range(2):
+        identifier = ledger.reserve("nav", Decimal("0.2"))
+        ledger.finish(identifier, True)
+        ledger.reconcile(identifier, Decimal("0.2"), str(i) * 64)
+    assert ledger.status()["spent"] == 1
+    assert ledger.status()["available"] == 299
+
+
+def test_old_pending_ledger_upgraded_once(tmp_path):
+    path = tmp_path / "legacy.sqlite"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("CREATE TABLE grant_limit(points INTEGER NOT NULL)")
+        db.execute("INSERT INTO grant_limit VALUES (300)")
+        db.execute(
+            "CREATE TABLE attempts(id TEXT PRIMARY KEY, probe TEXT, started TEXT, "
+            "reserved INTEGER NOT NULL, actual INTEGER, ok INTEGER, receipt TEXT UNIQUE)"
+        )
+        db.execute(
+            "INSERT INTO attempts VALUES ('prior','nav','2026-01-01T10:00:00+08:00',"
+            "10,2,1,?)",
+            ("a" * 64,),
+        )
+        db.execute(
+            "INSERT INTO attempts VALUES ('pending','price','2026-01-02T10:00:00+08:00',"
+            "298,NULL,1,NULL)"
+        )
+    ledger = alice.Points(path)
+    assert ledger.pending()["id"] == "pending"
+    assert ledger.pending()["reserved"] == 298
+    assert ledger.status()["verified"] == 2
+    ledger.reconcile("pending", Decimal("0.6"), "b" * 64)
+    assert alice.Points(path).status()["spent"] == 2.6
+    assert alice.Points(path).status()["available"] == 297.4
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == alice.POINT_SCHEMA
+        assert db.execute("SELECT actual FROM attempts ORDER BY id").fetchall() == [
+            (600000,), (2000000,)
+        ]
+
+
+def test_fractional_gift_keeps_cumulative_limit(ledger, monkeypatch):
+    from datetime import timedelta
+
+    identifier = ledger.reserve("etf_daily", 300, live=True)
+    ledger.finish(identifier, True)
+    ledger.reconcile(identifier, Decimal("0.6"), "a" * 64)
+    assert ledger.status()["gift_limit"] == 0
+    next_day = alice._now() + timedelta(days=1)
+    monkeypatch.setattr(alice, "_now", lambda: next_day)
+    ledger.observe_gift(300, next_day, next_day.replace(hour=23, minute=59, second=59))
+    assert ledger.status()["gift_limit"] == 299.4
+    with pytest.raises(ValueError):
+        ledger.reserve("nav", 300, live=True)
+    second = ledger.reserve("nav", Decimal("299.4"), live=True)
+    assert ledger.pending()["id"] == second
+    assert ledger.pending()["reserved"] == 299.4
 
 
 @pytest.fixture

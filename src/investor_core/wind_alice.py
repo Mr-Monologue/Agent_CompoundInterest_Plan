@@ -28,6 +28,29 @@ QUESTIONS = {
     "calendar": "上海证券交易所最近交易日和休市日的交易日历",
 }
 MAX_POINTS = 300
+POINT_SCALE = 1_000_000
+POINT_SCHEMA = 1
+PointValue = int | Decimal
+
+
+def _units(value: object) -> int:
+    """Convert exact decimal points to integer millionths; reject rounding."""
+    if type(value) is int and 0 <= value <= MAX_POINTS:
+        return value * POINT_SCALE
+    if isinstance(value, Decimal) and value.is_finite() and 0 <= value <= MAX_POINTS:
+        if value == 0:
+            return 0
+        if value >= Decimal("0.000001"):
+            numerator, denominator = value.as_integer_ratio()
+            scaled, remainder = divmod(numerator * POINT_SCALE, denominator)
+            if not remainder:
+                return scaled
+    raise ValueError("积分精度或额度无效")
+
+
+def _points(units: int) -> int | float:
+    """JSON-compatible display only. All accounting operates on integer units."""
+    return units // POINT_SCALE if units % POINT_SCALE == 0 else units / POINT_SCALE
 
 
 def _now() -> datetime:
@@ -41,21 +64,49 @@ class Points:
         if not path.is_absolute() or not path.is_file():
             raise ValueError("缺少积分账本")
         self.uri = path.as_uri() + "?mode=rw"
+        with closing(sqlite3.connect(self.uri, uri=True)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if version == 0:
+                self._upgrade(db)
+            elif version != POINT_SCHEMA:
+                raise ValueError("积分账本版本不支持")
+            self._balance(db)
+
+    @staticmethod
+    def _upgrade(db: sqlite3.Connection) -> None:
+        """Atomically preserve old whole-point grants, reservations and receipts."""
+        columns = [("grant_limit", "points"), ("attempts", "reserved"), ("attempts", "actual")]
+        if db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='daily_gift'"
+        ).fetchone():
+            columns.append(("daily_gift", "points"))
+        for table, column in columns:
+            if db.execute(
+                f"SELECT 1 FROM {table} WHERE {column} IS NOT NULL AND "
+                f"(typeof({column})!='integer' OR {column}<0 OR {column}>?)",
+                (MAX_POINTS,),
+            ).fetchone():
+                raise ValueError("旧积分账本含非整数或异常金额")
+            db.execute(f"UPDATE {table} SET {column}={column}*?", (POINT_SCALE,))
+        db.execute(f"PRAGMA user_version={POINT_SCHEMA}")
 
     @classmethod
-    def create(cls, path: Path, available: int) -> Points:
-        if not path.is_absolute() or type(available) is not int or not 0 <= available <= MAX_POINTS:
+    def create(cls, path: Path, available: PointValue) -> Points:
+        if not path.is_absolute():
             raise ValueError("不可用的积分额度")
+        units = _units(available)
         path.touch(mode=0o600, exist_ok=False)
-        ledger = cls(path)
-        with closing(sqlite3.connect(ledger.uri, uri=True)) as db, db:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
             db.execute("CREATE TABLE grant_limit(points INTEGER NOT NULL)")
-            db.execute("INSERT INTO grant_limit VALUES (?)", (available,))
+            db.execute("INSERT INTO grant_limit VALUES (?)", (units,))
             db.execute(
                 "CREATE TABLE attempts(id TEXT PRIMARY KEY, probe TEXT, started TEXT, "
                 "reserved INTEGER NOT NULL, actual INTEGER, ok INTEGER, receipt TEXT UNIQUE)"
             )
-        return ledger
+            db.execute(f"PRAGMA user_version={POINT_SCHEMA}")
+        return cls(path)
 
     @staticmethod
     def _balance(db: sqlite3.Connection) -> tuple[int, int, int]:
@@ -66,7 +117,7 @@ class Points:
             "COALESCE(SUM(CASE WHEN actual IS NULL THEN reserved END),0), "
             "COUNT(*) - COUNT(actual) FROM attempts"
         ).fetchone()
-        if not 0 <= ceiling <= MAX_POINTS or not 0 <= used + held <= ceiling:
+        if not 0 <= ceiling <= MAX_POINTS * POINT_SCALE or not 0 <= used + held <= ceiling:
             raise ValueError("积分账本异常")
         return ceiling - used - held, held, pending
 
@@ -81,12 +132,12 @@ class Points:
             return dict(
                 calls=calls,
                 failed=failed,
-                verified=actual,
-                held=held,
+                verified=_points(actual),
+                held=_points(held),
                 pending=pending,
-                available=remaining,
-                gift_limit=0 if pending else min(remaining, self._gift(db, _now())),
-                spent=None if pending else actual,
+                available=_points(remaining),
+                gift_limit=0 if pending else _points(min(remaining, self._gift(db, _now()))),
+                spent=None if pending else _points(actual),
             )
 
     def pending(self) -> Json | None:
@@ -99,7 +150,9 @@ class Points:
             ).fetchall()
             if len(rows) > 1:
                 raise ValueError("积分账本异常")
-            return dict(rows[0]) if rows else None
+            if not rows:
+                return None
+            return {**dict(rows[0]), "reserved": _points(rows[0]["reserved"])}
 
     @staticmethod
     def _settlements(db: sqlite3.Connection) -> None:
@@ -108,12 +161,11 @@ class Points:
             "(attempt TEXT PRIMARY KEY, settled TEXT NOT NULL)"
         )
 
-    def observe_gift(self, points: int, observed: datetime, expires: datetime) -> None:
+    def observe_gift(self, points: PointValue, observed: datetime, expires: datetime) -> None:
         """Record verified daily gift evidence without increasing the project budget."""
+        units = _units(points)
         if (
-            type(points) is not int
-            or not 0 <= points <= MAX_POINTS
-            or not isinstance(observed, datetime)
+            not isinstance(observed, datetime)
             or observed.utcoffset() is None
             or not isinstance(expires, datetime)
             or expires.utcoffset() is None
@@ -142,7 +194,7 @@ class Points:
                 raise ValueError("需要更新的赠分证据")
             db.execute(
                 "INSERT INTO daily_gift VALUES (?,?,?,NULL)",
-                (observed.isoformat(), expires.isoformat(), points),
+                (observed.isoformat(), expires.isoformat(), units),
             )
 
     @staticmethod
@@ -162,18 +214,19 @@ class Points:
             return 0
         return int(row[2])
 
-    def reserve(self, probe: str, bound: int | None, *, live: bool = False) -> str:
-        if probe not in (*QUESTIONS, *FUND_READS, "price") or type(bound) is not int or bound <= 0:
+    def reserve(self, probe: str, bound: PointValue | None, *, live: bool = False) -> str:
+        units = _units(bound)
+        if probe not in (*QUESTIONS, *FUND_READS, "price") or units <= 0:
             raise ValueError("未核实工具或单次积分上限")
         with closing(sqlite3.connect(self.uri, uri=True)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             available, _, pending = self._balance(db)
-            if pending or bound > available:
+            if pending or units > available:
                 raise ValueError("积分待核对或额度不足")
             now = _now()
             identifier = uuid.uuid4().hex
             if live:
-                if bound > self._gift(db, now):
+                if units > self._gift(db, now):
                     raise ValueError("缺少当日可用赠分或需更新共享余额")
                 db.execute(
                     "UPDATE daily_gift SET used=? WHERE observed="
@@ -182,7 +235,7 @@ class Points:
                 )
             db.execute(
                 "INSERT INTO attempts VALUES (?,?,?,?,NULL,NULL,NULL)",
-                (identifier, probe, now.isoformat(), bound),
+                (identifier, probe, now.isoformat(), units),
             )
             return identifier
 
@@ -196,12 +249,11 @@ class Points:
             ):
                 raise ValueError("请求状态异常")
 
-    def reconcile(self, identifier: str, actual: int, receipt_digest: str) -> None:
+    def reconcile(self, identifier: str, actual: PointValue, receipt_digest: str) -> None:
         """Use only a matched billing receipt, never the tool payload or balance guess."""
+        units = _units(actual)
         if (
-            type(actual) is not int
-            or actual < 0
-            or len(receipt_digest) != 64
+            len(receipt_digest) != 64
             or not set(receipt_digest) <= set("0123456789abcdef")
         ):
             raise ValueError("回执无效")
@@ -210,7 +262,7 @@ class Points:
                 db.execute(
                     "UPDATE attempts SET actual=?, receipt=? WHERE id=? AND actual IS NULL "
                     "AND ok IS NOT NULL AND reserved>=?",
-                    (actual, receipt_digest, identifier, actual),
+                    (units, receipt_digest, identifier, units),
                 ).rowcount
                 != 1
             ):
@@ -319,7 +371,11 @@ def capabilities() -> dict[str, bool]:
 
 
 def probe(
-    ledger: Points, operation: str, *, verified_bound: int | None = None, day: date | None = None
+    ledger: Points,
+    operation: str,
+    *,
+    verified_bound: PointValue | None = None,
+    day: date | None = None,
 ) -> Json:
     """Run one approved read after free-only entitlement and upper bound verification."""
     key = _credential()
@@ -451,7 +507,7 @@ def _daily_values(result: Json, day: date) -> tuple[str, str | None]:
 
 
 def check_etf_day(
-    ledger: Points, day: date, public: list[Json], *, verified_bound: int | None = None
+    ledger: Points, day: date, public: list[Json], *, verified_bound: PointValue | None = None
 ) -> Json:
     """One on-demand in-memory comparison. Never archive or replace a decision."""
     result = probe(ledger, "etf_daily", day=day, verified_bound=verified_bound)
