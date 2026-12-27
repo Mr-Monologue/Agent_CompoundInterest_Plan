@@ -410,3 +410,57 @@ def test_complete_prior_window_still_fetches_today(monkeypatch):
     quality.supplement(Feed(), {"paths": {"512800": path}}, DAY)
     assert path["rows"][-1]["day"] == str(DAY)
     assert path["rows"][-1]["amount"] == "7890"
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["month", "exact", "unavailable", "rate", "retry_after", "conflict", "missing", "mismatch"],
+)
+def test_turnover_retries_only_missing_service_windows(case):
+    import httpx
+
+    from investor_core.shadow_quality import fill_turnover_window
+
+    end = date(2026, 12, 25)
+    dates = [f"2026-12-{d}" for d in (14, 15, 16, 17, 18, 21, 22, 23, 24, 25)]
+    points = {
+        d: dict(day=d, price="2", amount=None, known_at="2026-12-25T15:01:00+08:00") for d in dates
+    }
+    calls = []
+
+    class Feed:
+        def __init__(self):
+            self.sources = {}
+
+        def read(self, key, url, params):
+            calls.append(params["start"])
+            assert params["end"] == "20261225"
+            if len(calls) == 1 or (case == "exact" and len(calls) == 2) or case == "unavailable":
+                r = httpx.Response(
+                    429 if case == "rate" else 503,
+                    request=httpx.Request("GET", url),
+                    headers={"Retry-After": "60"} if case == "retry_after" else {},
+                )
+                r.raise_for_status()
+            self.sources[key] = {"retrieved_at": "2026-12-25T16:00:00+08:00"}
+            bars = [[d, "2", "2", "0", "0%", "1", "3", "10", "0.2"] for d in dates]
+            if case == "conflict":
+                bars[-1][2] = "3"
+            if case == "missing":
+                bars.pop()
+            return json.dumps(
+                [dict(code="cn_510300" if case == "mismatch" else "cn_512800", status=0, hq=bars)]
+            )
+
+    conflicts = []
+    fill_turnover_window(Feed(), "512800", points, end, conflicts)
+    assert (
+        calls
+        == ["20261210", "20261201", "20261214"][
+            : {"rate": 1, "retry_after": 1, "exact": 3, "unavailable": 3}.get(case, 2)
+        ]
+    )
+    assert conflicts == ([dates[-1]] if case == "conflict" else [])
+    assert all(
+        v["amount"] == ("2000.0" if case in {"month", "exact"} else None) for v in points.values()
+    )
