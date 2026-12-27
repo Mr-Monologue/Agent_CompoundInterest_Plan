@@ -337,7 +337,7 @@ def supplement(feed: Any, packet: Json, end: date) -> None:
 def fill_turnover_window(
     feed: Any, code: str, points: dict[str, Json], end: date, conflicts: list[str]
 ) -> None:
-    """One shorter Sohu window when the long history was unavailable. Never patch a subset."""
+    """Recover one complete window. Only an unavailable service permits another date range."""
     key = "sohu-" + code
     days = sorted(points)[-10:]
     start = end - timedelta(days=15)
@@ -351,19 +351,30 @@ def fill_turnover_window(
     ):
         return
     try:
-        raw = feed.read(
-            key,
-            "https://q.stock.sohu.com/hisHq",
-            {
-                "code": "cn_" + code,
-                "start": start.strftime("%Y%m%d"),
-                "end": end.strftime("%Y%m%d"),
-                "stat": "0",
-                "order": "D",
-                "period": "d",
-                "rt": "json",
-            },
-        )
+        first = date.fromisoformat(days[0])
+        # All alternatives must cover the same ten dates in one response.
+        # Feed.read enforces the shared budget, including unsuccessful attempts.
+        for since in dict.fromkeys((start, first.replace(day=1), first)):
+            try:
+                raw = feed.read(
+                    key,
+                    "https://q.stock.sohu.com/hisHq",
+                    {
+                        "code": "cn_" + code,
+                        "start": since.strftime("%Y%m%d"),
+                        "end": end.strftime("%Y%m%d"),
+                        "stat": "0",
+                        "order": "D",
+                        "period": "d",
+                        "rt": "json",
+                    },
+                )
+                break
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code != 503 or "retry-after" in exc.response.headers:
+                    return
+        else:
+            return
         (result,) = json.loads(raw)
         if result["code"] != "cn_" + code or result["status"] != 0:
             return
