@@ -131,7 +131,9 @@ def report(result: Json, state: Json) -> None:
         "on_time_public_days": list(decisions) if mode == "PUBLIC" else [],
         "first_capture": next(iter(decisions), None) if mode == "PUBLIC" else None,
         "coverage_gaps": gaps if mode == "PUBLIC" else [],
-        "unavailable_requests": [x["day"] for x in state["events"] if x["status"] != "收盘"]
+        "unavailable_requests": [
+            x["day"] for x in state["events"] if x["status"] not in ("收盘", "估值确认")
+        ]
         if mode == "PUBLIC"
         else [],
         "verified_start": None,

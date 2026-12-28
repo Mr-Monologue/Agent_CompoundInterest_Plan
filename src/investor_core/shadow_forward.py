@@ -58,7 +58,10 @@ def closing_data(raw: Json, cut: datetime) -> Json:
             known = clock(row["known_at"])
             if known.date() == date.fromisoformat(row["day"]) and known.hour < 15:
                 continue
-            if not complete(row) or (row["day"] == str(cut.date()) and not complete(series)):
+            if not complete(row) or (
+                not complete(series)
+                and (row["day"] == str(cut.date()) or series.get("basis") == "UNIT_NAV")
+            ):
                 continue
             rows.append(row)
         paths[code] = {**series, "rows": rows}
@@ -155,20 +158,25 @@ def validate_weekly(plan: Json, cut: datetime) -> None:
         seen.add(code)
 
 
-def admit(raw: Json, now: datetime) -> Json:
+def admit(raw: Json, now: datetime, *, settlement_day: str | None = None) -> Json:
     """Fail closed before archiving. Authentication and rights belong to the host."""
     check_payload(raw)
     cut = clock(raw["captured_at"])
     proof = raw.get("admission", {})
+    receipt = settlement_day is not None
+    if proof.get("valuation_only", False) is not receipt:
+        raise ValueError("仅原账户允许补充估值")
+    session = date.fromisoformat(settlement_day) if settlement_day else cut.date()
     if (
         raw.get("mode") != "PUBLIC"
         or raw.get("sample") is not None
         or cut.date() != now.date()
         or cut > now
-        or cut.hour < 15
-        or cut.weekday() >= 5
-        or str(cut.date()) in raw.get("holidays", [])
-        or str(cut.date()) in calendar(cut.date())["holidays"]
+        or session > cut.date()
+        or (session == cut.date() and cut.hour < 15)
+        or session.weekday() >= 5
+        or str(session) in raw.get("holidays", [])
+        or str(session) in calendar(session)["holidays"]
         or proof.get("market_closed", True) is not True
         or proof.get("close_complete", True) is not True
         or proof.get("session_status", "CLOSED") != "CLOSED"
@@ -231,7 +239,7 @@ def admit(raw: Json, now: datetime) -> Json:
     if (
         radar.get("blocked")
         or set(radar["gaps"]).intersection(raw["directions"])
-        or radar["sessions"][-1] != str(cut.date())
+        or radar["sessions"][-1] != str(session)
         or not radar["all"]
         or radar["coverage"][0] != radar["coverage"][1]
         or radar["amount_coverage"] != radar["coverage"][1]
@@ -240,21 +248,84 @@ def admit(raw: Json, now: datetime) -> Json:
     return locked
 
 
-def verified(state: Json, result: Json, first: bool, authorized: bool) -> None:
-    if not authorized or result["mode"] != "PUBLIC" or not first or result["status"] != "收盘":
+def verified(
+    state: Json, result: Json, first: bool, authorized: bool, raw: Json | None = None
+) -> None:
+    """Only admitted first decisions create obligations. A receipt never creates a decision."""
+    if not authorized or result["mode"] != "PUBLIC":
         return
-    day = result["cutoff"][:10]
-    if day != result["valuation"] or result["calendar_gaps"] or result["calendar_conflicts"]:
+    routes = ("cash", "regular", "dynamic", "staged")
+    if raw is None:
+        # Standalone report validation has no authority to settle a journal.
+        day = result["cutoff"][:10]
+        if (
+            first
+            and result["status"] == "收盘"
+            and day == result["valuation"]
+            and not result["calendar_gaps"]
+            and not result["calendar_conflicts"]
+            and not state.get("admitted_plan")
+            and all(
+                result["comparison"]["paths"].get(k, {}).get("equity") is not None for k in routes
+            )
+        ):
+            state.setdefault("verified", {}).setdefault(day, result["evidence_id"])
         return
-    state.setdefault("verified", {}).setdefault(day, result["evidence_id"])
+    today = result["cutoff"][:10]
+    waiting = state.setdefault("pending_valuation", {})
+    if first and result["status"] == "收盘" and today == result["valuation"]:
+        legs = raw["shadow_plan"].get("weekly", [])
+        instruments = [leg["instrument"] for leg in legs] or [raw["original"]]
+        instruments.extend(f for f in raw.get("funds", []) if f.get("venue") == "OTC")
+        required = {f["code"] for f in instruments}
+        required.update(c for c, p in raw["paths"].items() if p["basis"] == "UNIT_NAV")
+        waiting[today] = {
+            c: raw["paths"].get(c, {}).get("basis", "UNIT_NAV") for c in sorted(required)
+        }
+
+    curves = result["projection"]["curves"]
+    complete = set.intersection(
+        *({r["day"] for r in curves[name] if r.get("equity") is not None} for name in routes)
+    )
+    confirmed = state.setdefault("confirmed_by", {})
+    pending: Json = {}
+    for day, requirements in list(waiting.items()):
+        missing = {}
+        for code, basis in requirements.items():
+            point = state["marks"].get(code, {}).get(day, {})
+            if (
+                point.get("basis") != "TOTAL_RETURN"
+                or day in state["invalid"].get(code, [])
+                or (
+                    basis == "UNIT_NAV"
+                    and ("unit_nav" not in point or point.get("distribution") is None)
+                )
+            ):
+                missing[code] = basis
+        if (
+            missing
+            or day not in complete
+            or result["calendar_gaps"]
+            or result["calendar_conflicts"]
+        ):
+            pending[day] = missing
+            continue
+        decision = state["decisions"][day]
+        state.setdefault("verified", {})[day] = decision["evidence"]
+        confirmed[day] = result["evidence_id"]
+        del waiting[day]
+    result["forward"].update(pending_valuation=pending, confirmed_by=confirmed)
+    if pending:
+        result["forward"]["reason"] = "已锁定首判, 待确认净值或四路径估值"
 
 
 def four_weeks(state: Json, result: Json) -> Json:
-    start = min(state["verified"])
+    start = min([*state["verified"], *state.get("pending_valuation", {})])
     until = str(date.fromisoformat(start) + timedelta(days=27))
     days = [d for d in state["days"] if start <= d <= until]
     dates = [date.fromisoformat(start) + timedelta(days=i) for i in range(28)]
-    expected = {str(d) for d in dates if d.weekday() < 5 and str(d) <= result["cutoff"][:10]} - set(
+    through = result["valuation"] if result.get("status") == "估值确认" else result["cutoff"][:10]
+    expected = {str(d) for d in dates if d.weekday() < 5 and str(d) <= through} - set(
         state.get("holidays", [])
     )
     gaps = sorted((expected | set(days)) - (set(state["verified"]) & set(days)))
@@ -265,7 +336,7 @@ def four_weeks(state: Json, result: Json) -> Json:
         "status": "未满四周",
         "comparison": None,
     }
-    if result["cutoff"][:10] < until:
+    if through < until:
         return review
     if gaps or any(d <= until for d in result["calendar_gaps"] + result["calendar_conflicts"]):
         review["status"] = "四周有缺口, 不判胜负"

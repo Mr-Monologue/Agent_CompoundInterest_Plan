@@ -24,7 +24,13 @@ from investor_core.satellite_radar import (
 from investor_core.satellite_replay import channel_at
 from investor_core.satellite_sources import REFERENCE, Feed
 from investor_core.satellite_value import report
-from investor_core.shadow_forward import admit, closing_data, four_weeks, verified, weekly_identity
+from investor_core.shadow_forward import (
+    admit,
+    closing_data,
+    four_weeks,
+    verified,
+    weekly_identity,
+)
 from investor_core.shadow_quality import supplement
 
 DAILY = "今天市场有什么变化,有没有新机会,昨天的判断怎么样"
@@ -185,6 +191,59 @@ def continuous_nav(state: Json, code: str, path: Json, start: str) -> None:
             marks[day] = updated
 
 
+def ingest_prices(state: Json, raw: Json, paths: Json, cut: datetime, timely: bool) -> None:
+    days = state["days"]
+    today = str(cut.date())
+    for code, path in paths.items():
+        marks = state["marks"].setdefault(code, {})
+        fills = state["fills"].setdefault(code, {})
+        basis = quote_basis(raw, code)
+        if raw["paths"][code].get("basis") == "UNIT_NAV":
+            continuous_nav(state, code, path, days[0])
+        for d in path:
+            if d < days[0] or d > days[-1]:
+                continue
+            point = {**path[d], "basis": basis}
+            if basis != "TOTAL_RETURN" and d in fills:
+                # A price-only feed cannot restate a verified historical total return.
+                continue
+            if d in marks and clock(point["known_at"]) < clock(marks[d]["known_at"]):
+                continue
+            marks[d] = point
+            if basis != "TOTAL_RETURN":
+                state.setdefault("price_observations", {}).setdefault(code, {}).setdefault(d, point)
+            # Missing observations first received later must not drive an old exit.
+            if basis == "TOTAL_RETURN":
+                fills.setdefault(d, {**point, "known_at": cut.isoformat()})
+            if d in state["invalid"].get(code, []):
+                state["invalid"][code].remove(d)
+        if (
+            timely
+            and today in path
+            and today not in state["decisions"]
+            and not state["calendar_gaps"]
+            and not state["calendar_conflicts"]
+            and basis == "TOTAL_RETURN"
+        ):
+            state["decision_days"].setdefault(code, []).append(today)
+
+
+def settle_prices(state: Json, raw: Json, radar: Json, cut: datetime) -> None:
+    """An off-cycle receipt can only supply outstanding day/instrument pairs."""
+    paths: Json = {}
+    for day, missing in state.get("pending_valuation", {}).items():
+        for code, basis in missing.items():
+            point = radar["paths"].get(code, {}).get(day)
+            if not point or raw["paths"][code]["basis"] != basis or code in radar["gaps"]:
+                continue
+            if day in state["fills"].get(code, {}):
+                continue
+            paths.setdefault(code, {})[day] = point
+    if not paths:
+        raise ValueError("没有可确认的待披露净值")
+    ingest_prices(state, raw, paths, cut, False)
+
+
 def ingest(state: Json, raw: Json, radar: Json, cut: datetime, timely: bool) -> None:
     today = str(cut.date())
     days = state["days"]
@@ -230,38 +289,7 @@ def ingest(state: Json, raw: Json, radar: Json, cut: datetime, timely: bool) -> 
             state["public_watch"] = {
                 c: d for c, d in watch.items() if d >= days[-RULES["horizon"] - 1]
             }
-    for code, path in radar["paths"].items():
-        marks = state["marks"].setdefault(code, {})
-        fills = state["fills"].setdefault(code, {})
-        basis = quote_basis(raw, code)
-        if raw["paths"][code].get("basis") == "UNIT_NAV":
-            continuous_nav(state, code, path, days[0])
-        for d in path:
-            if d < days[0] or d > days[-1]:
-                continue
-            point = {**path[d], "basis": basis}
-            if basis != "TOTAL_RETURN" and d in fills:
-                # A price-only feed cannot restate a verified historical total return.
-                continue
-            if d in marks and clock(point["known_at"]) < clock(marks[d]["known_at"]):
-                continue
-            marks[d] = point
-            if basis != "TOTAL_RETURN":
-                state.setdefault("price_observations", {}).setdefault(code, {}).setdefault(d, point)
-            # Missing observations first received later must not drive an old exit.
-            if basis == "TOTAL_RETURN":
-                fills.setdefault(d, {**point, "known_at": cut.isoformat()})
-            if d in state["invalid"].get(code, []):
-                state["invalid"][code].remove(d)
-        if (
-            timely
-            and today in path
-            and today not in state["decisions"]
-            and not state["calendar_gaps"]
-            and not state["calendar_conflicts"]
-            and basis == "TOTAL_RETURN"
-        ):
-            state["decision_days"].setdefault(code, []).append(today)
+    ingest_prices(state, raw, radar["paths"], cut, timely)
     for code, series in raw["paths"].items():
         for d in series.get("conflicts", []):
             if d in days and d not in state["invalid"].setdefault(code, []):
@@ -388,7 +416,18 @@ def run(
         raise ValueError("准入只适用于已恢复的真实账户")
     if state.get("admitted_plan") and approved_packet is None:
         raise ValueError("已准入账户缺少当日受保护数据, 暂停推进")
-    plan = admit(approved_packet, datetime.now(LOCAL)) if approved_packet is not None else None
+    receipt = bool(approved_packet and approved_packet.get("admission", {}).get("valuation_only"))
+    if receipt and (not state.get("admitted_plan") or not state.get("days")):
+        raise ValueError("没有已锁定的前瞻账户")
+    plan = (
+        admit(
+            approved_packet,
+            datetime.now(LOCAL),
+            settlement_day=state["days"][-1] if receipt else None,
+        )
+        if approved_packet is not None
+        else None
+    )
     raw = (
         approved_packet
         if approved_packet is not None
@@ -445,7 +484,13 @@ def run(
     brief["held"] = portfolio.get("held", [])
     valuation = radar["sessions"][-1] if radar["sessions"] else None
     closed = cut.weekday() >= 5 or today in raw.get("holidays", [])
-    timely = not closed and not radar.get("blocked") and valuation == today and cut.hour >= 15
+    timely = (
+        not receipt
+        and not closed
+        and not radar.get("blocked")
+        and valuation == today
+        and cut.hour >= 15
+    )
     status = (
         "收盘"
         if timely
@@ -456,6 +501,8 @@ def run(
             else "收盘未到或披露迟到"
         )
     )
+    if receipt:
+        status = "估值确认"
     if not radar["sessions"] and raw.get("gaps"):
         status = "断网或行情不可用"
     if REFERENCE in radar["gaps"] and radar["gaps"][REFERENCE] == "来源冲突":
@@ -522,20 +569,27 @@ def run(
     )
     if previous and digest == previous["digest"]:
         return previous
-    save_once(root / "snapshots" / (key + ".json"), packet)
     current = state["decisions"].get(today)
-    ingest(state, raw, radar, cut, timely)
+    if receipt:
+        settle_prices(state, raw, radar, cut)
+    else:
+        ingest(state, raw, radar, cut, timely)
     if (
         plan
         and not state.get("verified")
         and (state["calendar_gaps"] or state["calendar_conflicts"])
     ):
         raise ValueError("首个真实前瞻日存在未核实日历, 未计入")
-    proposal = decide(state, brief, radar, today, key) if timely else None
+    settling = bool(plan and current)
+    proposal = decide(state, brief, radar, today, key) if timely and not settling else None
     if proposal and not current:
         state["decisions"][today] = proposal
         state["signals"].extend(proposal["orders"])
-    category = "新判断" if proposal else status
+    category = "资料订正" if settling else "新判断" if proposal else status
+    if current and settling:
+        brief["observations"] = current["observations"]
+    elif receipt:
+        brief["observations"] = []
     if current and proposal:
 
         def choices(v: Json) -> list[object]:
@@ -590,7 +644,7 @@ def run(
         "personal_execution": None,
     }
     report(result, state)
-    if plan:
+    if plan and not receipt:
 
         def tool_block(f: Json, amount: D | None = None) -> str | None:
             if today not in radar["paths"].get(f["code"], {}):
@@ -621,19 +675,21 @@ def run(
                 k: v.get("equity") is not None for k, v in result["comparison"]["paths"].items()
             },
         }
-    verified(state, result, current is None and bool(proposal), bool(plan))
+    if plan:
+        verified(state, result, current is None and bool(proposal), True, raw)
     if state.get("verified"):
         valid = sorted(state["verified"])
         result["forward"].update(
             verified_start=valid[0],
             verified_days=len(valid),
             evidence=state["verified"],
-            reason="仅计受保护数据源准入后的按时首判",
+            reason="仅计已确认四路径估值的按时首判",
             four_weeks=four_weeks(state, result),
         )
         result["profile"] = "私有存储已恢复, 仅计准入日"
     if portable:
         result["snapshot"] = f"shadow://snapshots/{key}.json"
+    save_once(root / "snapshots" / (key + ".json"), packet)
     name = version_key(result) + ".json"
     result["record"] = "shadow://reports/" + name if portable else str(root / "reports" / name)
     if not previous:

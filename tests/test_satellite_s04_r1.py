@@ -236,7 +236,9 @@ def test_missing_instrument_does_not_erase_market(tmp_path, advance):
         if i == 6:
             raw["paths"]["000001"]["rows"].pop()
         result = advance(root, raw)
-    assert result["forward"]["verified_days"] == 6
+    assert result["forward"]["verified_days"] == 5
+    assert result["original"]["day"] == result["valuation"]
+    assert result["valuation"] in result["forward"]["pending_valuation"]
     assert result["comparison"]["paths"]["regular"]["equity"] is None
     assert result["comparison"]["paths"]["dynamic"]["vs_regular"] is None
     assert D(result["comparison"]["paths"]["dynamic"]["equity"]) > 0

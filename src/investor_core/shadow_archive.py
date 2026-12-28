@@ -52,7 +52,7 @@ fields(
     "state",
     """account admitted_plan calendar_conflicts calendar_gaps channels days decision_days
 decisions events fills holidays initial invalid marks policy price_observations public_watch signals
-verified views""",
+verified views pending_valuation confirmed_by""",
 )
 fields(
     "reports result",
@@ -89,7 +89,7 @@ fields("instrument", "code known_at source terms venue")
 fields(
     "admission",
     """archive_allowed calendar_verified channels_verified conflicts disclosures_verified
-known_at live source market_closed close_complete session_status
+known_at live source valuation_only market_closed close_complete session_status
 comparable market regular_block regular_due weekly_blocks satellite_blocks""",
 )
 fields(
@@ -156,7 +156,7 @@ fields("tool", "admitted blocked earliest_pricing family proxy selected")
 fields(
     "forward",
     """admission coverage_gaps evidence first_capture four_weeks on_time_public_days reason
-unavailable_requests verified_days verified_start""",
+unavailable_requests verified_days verified_start pending_valuation confirmed_by""",
 )
 fields("four_weeks", "comparison missing start status through")
 fields("last_review", "day items source")
@@ -225,6 +225,9 @@ MAPS = {
     "daily_views": (DAY, "prices"),
     "prices": (DAY, "public_number"),
     "reinvest": (DAY, "public_number"),
+    "pending_valuation": (DAY, "nav_requirements"),
+    "nav_requirements": (CODE, "data_version"),
+    "confirmed_by": (DAY, "evidence_id"),
     "verified": (DAY, "evidence_id"),
     "evidence": (DAY, "evidence_id"),
     "basket": (r"[0-9]{1,6}", "public_number"),
@@ -560,6 +563,10 @@ def inspect(role: str, value: object) -> None:
                 child = "instrument" if role == "raw" else "decision"
             elif key == "paths" and role != "raw":
                 child = "routes"
+            elif role == "four_weeks" and key == "missing":
+                if not isinstance(item, list) or not all(day(d) for d in item):
+                    raise ValueError(DENIED)
+                continue
             elif role == "directory" and key == "previous":
                 child = "trading_day"
             elif role == "count" and key == "excluded":

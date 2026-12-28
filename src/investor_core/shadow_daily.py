@@ -53,7 +53,11 @@ def answer(r: Json, query: str, continuity: str, state: Json) -> Json:
             lines.append(f"{code} · {why}")
     if count:
         lines.append(r["forward"]["four_weeks"]["status"] + "。")
-    if not count:
+    pending = r["forward"].get("pending_valuation", {})
+    for locked, codes in sorted(pending.items()):
+        details = "、".join(sorted(codes)) or "四路径估值或日历"
+        lines.append(f"{locked} 首判已锁定, 待确认 {details}, 暂不计入有效观察。")
+    if not count and not pending:
         lines.append("未满足真实跨会话恢复及数据准入条件, 本次不计前瞻。")
     if market.get("basis") == "ETF_PRICE_ONLY":
         lines.append("ETF 仅价格观察, 不能替代分红复权总回报。")
