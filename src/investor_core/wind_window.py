@@ -84,7 +84,7 @@ def _fetch(
             params=dict(name="get_fund_kline", arguments=args, _meta={"clientVersion": "4.0.0"}),
         )
         result = wind._request(payload, key)
-        ok = True
+        ledger.check_result(result)
         # Preserve the original tool result, including the exact content text. No headers.
         body = json.dumps(
             dict(args=args, received=wind._now().isoformat(), result=result), ensure_ascii=False
@@ -96,6 +96,7 @@ def _fetch(
             f.write(body)
             f.flush()
             os.fsync(f.fileno())
+        ok = True
     finally:
         ledger.finish(identifier, ok)
 
