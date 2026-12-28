@@ -3392,3 +3392,7 @@ admission | 原包缺 source、known_at、live、archive_allowed、calendar_veri
 **7. 影响**　未向私有库写入此次行情和判断，未新开账户，未调用 Wind，未改变冻结参数、实际持仓、预算或交易安排。生产 UNKNOWN。
 
 **8. 接续**　继续授权限于 S04。取得来源许可后，在合格当日重新核验，绑定原账户、锁定首判、回读，再按原规则确认净值和有效日。无常驻任务、部署或交易。
+
+**S04 正式入口交付补证**　[PR #269](https://github.com/Mr-Monologue/Agent_CompoundInterest_Plan/pull/269) 自审、回归和合并完成。feature 544bb02、测试合并 7a34a86、develop ceebd6b 均为 6010a3fb62216a67c405686a17a39d7bd17eaab1，合并后差异为空。S04 专项 373 通过。本地全库 1421 通过、14 跳过。[双平台 CI](https://github.com/Mr-Monologue/Agent_CompoundInterest_Plan/actions/runs/52286676455) Ubuntu 1422 通过、13 跳过，Windows 1426 通过、9 跳过。各有两条警告，私有资料缺失与平台特定跳过不计通过。Ruff、mypy 148 文件和 Windows PowerShell 解析通过。
+
+19:46 再核天天基金 lsjz。022463、002340 已披露 12 月 28 日净值，014978、000032 仅至 12 月 25 日。各自近 20 个披露点日期有序、无现金分红记录，复权日收益与公布涨跌幅差不超过万分之一。未以此覆盖原候选包。无已准入首判，未执行估值确认、归档写入或起算。S04 仍受阻。
