@@ -3423,3 +3423,5 @@ admission | 原包缺 source、known_at、live、archive_allowed、calendar_veri
 **7. 影响**　本轮新增 Wind 请求 0 次，未重置账本、充值、写入私有行情、交易、修改冻结参数或部署。历史资料与模拟时钟不计入 F，生产 UNKNOWN。
 
 **8. 接续**　持续授权限于 S04。按实际当日窗口补齐、准入、锁定判断、写入回读，估值完备后确认有效日。不追补，不启动常驻任务。
+
+**S04 Wind 主源交付补证**　[PR #270](https://github.com/Mr-Monologue/Agent_CompoundInterest_Plan/pull/270) 自审及集成完成。候选 7945afe、测试合并 7088647、develop 4ba2a33 同树 a268c0c254a26183143266092e441f5db88dd00c，合并后差异为空。本地 1433 通过、14 跳过。[双平台 CI](https://github.com/Mr-Monologue/Agent_CompoundInterest_Plan/actions/runs/52294105207) Ubuntu 1434 通过、13 跳过，Windows 1438 通过、9 跳过。各两条警告，未提供的私有资料及平台特定跳过不计通过。Ruff、mypy 149 文件、Windows PowerShell 解析通过。真实准入仍缺主源数据，本次没有真实首判、写入回读及观察起算日。
