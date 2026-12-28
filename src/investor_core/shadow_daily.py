@@ -246,8 +246,13 @@ def respond(
         accepted = bool(remote and pin and session_check(work, pin))
         approved = None
         if accepted and not quotes and not weekly and os.getenv("INVESTOR_SHADOW_FEED"):
+            from investor_core.wind_entry import verify_wind
+
             approved = load(Path(os.environ["INVESTOR_SHADOW_FEED"]))
+            verify_wind(approved)
             check_mandate(approved, open_book(work)[0].get("admitted_plan"))
+        if remote and not weekly and approved is None:
+            raise ValueError("缺少已核验 Wind 收盘包, 禁止回退至第三方行情归档")
         result = run(
             work,
             end,

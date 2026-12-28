@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sys
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -30,9 +31,11 @@ def sessions(end: date) -> list[date]:
     return result[::-1]
 
 
-def _args(days: list[date]) -> Json:
+def _args(days: list[date], symbol: str = CODE) -> Json:
+    if not re.fullmatch(r"(?:5[0-9]{5}\.SH|1[0-9]{5}\.SZ)", symbol):
+        raise ValueError("场内标的与交易所不符")
     return dict(
-        windcode=CODE,
+        windcode=symbol,
         begin_date=str(days[0]),
         end_date=str(days[-1]),
         period="10",
@@ -59,7 +62,9 @@ def _private(root: Path) -> None:
         raise PermissionError("目录权限过宽")
 
 
-def _fetch(root: Path, ledger: wind.Points, days: list[date], bound: wind.PointValue) -> None:
+def _fetch(
+    root: Path, ledger: wind.Points, days: list[date], bound: wind.PointValue, symbol: str = CODE
+) -> None:
     binding = Path(os.environ.get("INVESTOR_WIND_LEDGER", ""))
     if (
         os.getenv("INVESTOR_WIND_PLAN") != "free-only"
@@ -68,7 +73,7 @@ def _fetch(root: Path, ledger: wind.Points, days: list[date], bound: wind.PointV
     ):
         raise PermissionError("免费计划或账本未绑定")
     key = wind._credential()
-    args = _args(days)
+    args = _args(days, symbol)
     identifier = ledger.reserve("etf_daily", bound, live=True)
     ok = False
     try:
@@ -95,7 +100,7 @@ def _fetch(root: Path, ledger: wind.Points, days: list[date], bound: wind.PointV
         ledger.finish(identifier, ok)
 
 
-def _parse(item: Json) -> dict[str, Json]:
+def _parse(item: Json, symbol: str = CODE) -> dict[str, Json]:
     args = item["args"]
     end = date.fromisoformat(args["end_date"])
     if type(args["count"]) is not int or not 1 <= args["count"] <= 21:
@@ -106,7 +111,7 @@ def _parse(item: Json) -> dict[str, Json]:
         raise ValueError("缺少采集时区")
     received = received.astimezone(LOCAL)
     if (
-        args != _args(days)
+        args != _args(days, symbol)
         or received > wind._now()
         or end > received.date()
         or (end == received.date() and received.hour < 15)
@@ -129,10 +134,10 @@ def _parse(item: Json) -> dict[str, Json]:
             raise ValueError("交易日重复或越界")
         single = {**doc, "data": {**table, "rows": [v]}}
         close, amount = wind._daily_values(
-            {"content": [{"type": "text", "text": json.dumps(single)}]}, day
+            {"content": [{"type": "text", "text": json.dumps(single)}]}, day, symbol
         )
         rows[str(day)] = dict(
-            code=CODE,
+            code=symbol,
             source="Wind",
             basis="ETF_PRICE_ONLY",
             close=close,
@@ -167,7 +172,7 @@ def _parse(item: Json) -> dict[str, Json]:
     return rows
 
 
-def _load(root: Path) -> dict[str, Json]:
+def _load(root: Path, symbol: str = CODE, *, cut: datetime | None = None) -> dict[str, Json]:
     rows: dict[str, Json] = {}
     for path in sorted(root.glob("*.json")):
         if path.is_symlink():
@@ -176,7 +181,10 @@ def _load(root: Path) -> dict[str, Json]:
         if hashlib.sha256(body).hexdigest() != path.stem:
             raise ValueError("本地回包摘要不匹配")
         try:
-            parsed = _parse(json.loads(body))
+            item = json.loads(body)
+            parsed = _parse(item, symbol)
+            if cut and datetime.fromisoformat(item["received"]) > cut:
+                continue
         except (ArithmeticError, TypeError, KeyError, IndexError, AttributeError, ValueError):
             raise ValueError("隔离回包未通过日线核验, 请先离线复核") from None
         for d, row in parsed.items():
@@ -186,13 +194,13 @@ def _load(root: Path) -> dict[str, Json]:
 
 
 def collect(
-    root: Path, ledger: wind.Points, *, bound: wind.PointValue | None = None
+    root: Path, ledger: wind.Points, *, bound: wind.PointValue | None = None, symbol: str = CODE
 ) -> dict[str, Json]:
     """Replay by default. With an explicit bound request at most one missing run."""
     _private(root)
     now = wind._now()
     days = sessions(now.date() - timedelta(days=int(now.hour < 15)))
-    rows = _load(root)
+    rows = _load(root, symbol)
     missing = []
     for day in days:
         if str(day) not in rows:
@@ -200,8 +208,8 @@ def collect(
         elif missing:
             break
     if missing and bound is not None:
-        _fetch(root, ledger, missing, bound)
-        rows = _load(root)
+        _fetch(root, ledger, missing, bound, symbol)
+        rows = _load(root, symbol)
     return {str(d): rows[str(d)] for d in days if str(d) in rows}
 
 

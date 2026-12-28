@@ -418,8 +418,11 @@ def probe(
     verified_bound: PointValue | None = None,
     day: date | None = None,
     start: date | None = None,
+    fund: str = "001532",
 ) -> Json:
     """Run one approved read after free-only entitlement and upper bound verification."""
+    if fund != "001532" and (fund not in WEEKLY_CODES or operation != "nav_series"):
+        raise ValueError("未登记的定投净值请求")
     key = _credential()
     binding = os.getenv("INVESTOR_WIND_LEDGER")
     if (
@@ -441,18 +444,18 @@ def probe(
             if (
                 type(start) is not date
                 or type(day) is not date
-                or not 1 <= (day - start).days <= 6
+                or not (0 if fund in WEEKLY_CODES else 1) <= (day - start).days <= 6
                 or day > now.date()
                 or (day == now.date() and now.hour < 15)
             ):
-                raise ValueError("净值窗口须为已收盘的两至七个自然日")
+                raise ValueError("净值窗口须已收盘且不超过七个自然日")
         elif type(day) is not date or day >= datetime.now(LOCAL).date():
             raise ValueError("仅允许指定已结束的自然日")
         name = FUND_READS[operation]
         if operation == "nav_series" and start is not None and day is not None:
             args = {
                 "question": (
-                    f"请按交易日返回001532.OF从{_cn_day(start)}至{_cn_day(day)}逐日历史单位净值时间序列,"
+                    f"请按交易日返回{fund}.OF从{_cn_day(start)}至{_cn_day(day)}逐日历史单位净值时间序列,"
                     "日期作行,列为基金代码、净值日期、单位净值(元/份),每个净值日独立一行。"
                     "不要最新快照、成立日期或累计净值。"
                 )
@@ -497,8 +500,8 @@ def probe(
         ledger.finish(identifier, ok)
 
 
-def _daily_values(result: Json, day: date) -> tuple[str, str | None]:
-    """Parse a single 512800.SH day bound to the request by the MCP response ID."""
+def _daily_values(result: Json, day: date, symbol: str = "512800.SH") -> tuple[str, str | None]:
+    """Parse a single ETF day bound to the request by the MCP response ID."""
     try:
         (part,) = result["content"]
         if part["type"] != "text":
@@ -513,7 +516,7 @@ def _daily_values(result: Json, day: date) -> tuple[str, str | None]:
             raise ValueError
         row = dict(zip(names, values, strict=True))
         if any(
-            value not in ("512800.SH", "512800")
+            value not in (symbol, symbol[:6])
             for container in (document, table, row)
             for key, value in container.items()
             if key.upper() in ("WINDCODE", "WIND_CODE", "CODE", "SYMBOL")
@@ -626,7 +629,9 @@ def _unit_nav(result: Json, day: date) -> str:
         raise ValueError("单位净值标的、日期、数值或单位无法核实") from None
 
 
-def _nav_row(document: Json, envelope: Json, table: Json, row: list[object], day: date) -> str:
+def _nav_row(
+    document: Json, envelope: Json, table: Json, row: list[object], day: date, fund: str = "001532"
+) -> str:
     if not isinstance(row, list):
         raise ValueError
     columns = table["columns"]
@@ -643,7 +648,7 @@ def _nav_row(document: Json, envelope: Json, table: Json, row: list[object], day
         raise ValueError
     for container in (document, envelope, table, values):
         if container.get("error") or any(
-            v not in ("001532", "001532.OF") for k, v in container.items() if k.upper() in codes
+            v not in (fund, fund + ".OF") for k, v in container.items() if k.upper() in codes
         ):
             raise ValueError
     if not re.fullmatch(
@@ -710,18 +715,12 @@ def _cn_day(day: date) -> str:
     return f"{day.year}年{day.month}月{day.day}日"
 
 
-def check_nav_series(
-    ledger: Points,
-    days: list[date],
-    public: list[Json],
-    *,
-    verified_bound: PointValue | None = None,
-) -> Json:
-    """One metered request for an explicit set of expected sessions. No raw cache."""
-    if len(days) < 2 or any(type(d) is not date for d in days) or days != sorted(set(days)):
-        raise ValueError("须按交易日顺序提供不重复的日期")
-    result = probe(ledger, "nav_series", start=days[0], day=days[-1], verified_bound=verified_bound)
-    now = _now()
+WEEKLY_CODES = frozenset({"022463", "014978", "000032", "002340"})
+
+
+def nav_values(result: Json, days: list[date], fund: str) -> dict[str, str]:
+    if fund not in WEEKLY_CODES | {"001532"} or not days or days != sorted(set(days)):
+        raise ValueError("净值标的或日期不符")
     expected = {str(d): d for d in days}
     try:
         (part,) = result["content"]
@@ -767,11 +766,28 @@ def check_nav_series(
                 or values.get("单位净值币种", "人民币元") not in ("人民币元", "CNY", "人民币")
             ):
                 raise ValueError
-            observed[day] = _nav_row(document, envelope, table, row, expected[day])
+            observed[day] = _nav_row(document, envelope, table, row, expected[day], fund)
         if observed.keys() != expected.keys():
             raise ValueError
     except (ValueError, KeyError, TypeError, AttributeError, IndexError):
         raise ValueError("净值序列的日期、标的、单位或数值未通过核验") from None
+    return observed
+
+
+def check_nav_series(
+    ledger: Points,
+    days: list[date],
+    public: list[Json],
+    *,
+    verified_bound: PointValue | None = None,
+) -> Json:
+    """One metered request for an explicit set of expected sessions. No raw cache."""
+    if len(days) < 2 or any(type(d) is not date for d in days) or days != sorted(set(days)):
+        raise ValueError("须按交易日顺序提供不重复的日期")
+    result = probe(ledger, "nav_series", start=days[0], day=days[-1], verified_bound=verified_bound)
+    now = _now()
+    observed = nav_values(result, days, "001532")
+    expected = {str(d): d for d in days}
     rows = [
         r
         for r in public

@@ -95,12 +95,12 @@ comparable market regular_block regular_due weekly_blocks satellite_blocks""",
 )
 fields(
     "series",
-    "basis calendar code conflicts currency rows complete is_final final closed close_confirmed "
-    "status",
+    "wind_robust basis calendar code conflicts currency rows complete is_final final closed "
+    "close_confirmed status",
 )
 fields(
     "rows",
-    """amount amount_source basis day distribution known_at price source unit_nav reinvest
+    """volume amount amount_source basis day distribution known_at price source unit_nav reinvest
 complete is_final final closed close_confirmed status""",
 )
 fields("provider", "retrieved_at sha256 url")
