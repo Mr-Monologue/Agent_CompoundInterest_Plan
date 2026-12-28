@@ -17,7 +17,7 @@ from investor_core.personal_discovery import LOCAL
 from investor_core.research_brief import PublicResearch
 from investor_core.satellite_radar import clock
 
-FUNDS = ("022463", "000032", "002340", "040046", "001532", "007466")
+FUNDS = ("022463", "014978", "000032", "002340", "040046", "001532", "007466")
 PANEL = {
     "000300": "沪深300",
     "000510": "中证A500",

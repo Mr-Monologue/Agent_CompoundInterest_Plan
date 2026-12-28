@@ -12,6 +12,7 @@ from investor_core.personal_advice import save_once
 from investor_core.personal_brief import Json, load
 from investor_core.satellite_journal import DAILY, open_book, run
 from investor_core.satellite_value import NAMES, cases, delta_text
+from investor_core.shadow_forward import check_mandate
 from investor_core.shadow_github import LOCATION, GitHubArchive, bound_account
 from investor_core.shadow_store import LOST, Local, Objects, PrivateObject, checkout, seed, validate
 
@@ -45,6 +46,11 @@ def answer(r: Json, query: str, continuity: str, state: Json) -> Json:
         f"证据限制 · 仅影子研究, 取数缺项 {len(r['brief']['gaps'])}"
         f", 行情缺项 {len(market.get('gaps', {}))}。个人成交未验证。",
     ]
+    admission = r["forward"].get("admission", {})
+    if "weekly_blocks" in admission:
+        lines.append("周三定投预算日" if admission["regular_due"] else "今日非周三定投预算日")
+        for code, why in admission["weekly_blocks"].items():
+            lines.append(f"{code} · {why}")
     if count:
         lines.append(r["forward"]["four_weeks"]["status"] + "。")
     if not count:
@@ -237,6 +243,7 @@ def respond(
         approved = None
         if accepted and not quotes and not weekly and os.getenv("INVESTOR_SHADOW_FEED"):
             approved = load(Path(os.environ["INVESTOR_SHADOW_FEED"]))
+            check_mandate(approved, open_book(work)[0].get("admitted_plan"))
         result = run(
             work,
             end,

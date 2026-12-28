@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import os
 import re
 from datetime import date, datetime, timedelta
 from decimal import Decimal as D
+from pathlib import Path
 
-from investor_core.personal_brief import Json
+from investor_core.personal_brief import Json, load
 from investor_core.satellite_radar import at_cut, clock, sense
 from investor_core.satellite_value import comparison
 from investor_core.shadow_quality import calendar
@@ -74,12 +76,83 @@ def closing_data(raw: Json, cut: datetime) -> Json:
             return {**f, "terms": None}
         return f
 
+    if "weekly" in raw.get("shadow_plan", {}):
+        if raw.get("original") is not None:
+            raise ValueError("定投约定重复")
+        plan = raw["shadow_plan"]
+        legs = [{**leg, "instrument": instrument(leg["instrument"])} for leg in plan["weekly"]]
+        return {
+            **raw,
+            "paths": paths,
+            "shadow_plan": {**plan, "weekly": legs},
+            "funds": [instrument(f) for f in raw.get("funds", [])],
+        }
+
     return {
         **raw,
         "paths": paths,
         "original": instrument(raw["original"]),
         "funds": [instrument(f) for f in raw.get("funds", [])],
     }
+
+
+def check_mandate(packet: Json, prior: Json | None) -> None:
+    """A market provider cannot choose the initial weekly allocation."""
+    plan = packet.get("shadow_plan") or {}
+    path = os.getenv("INVESTOR_SHADOW_WEEKLY")
+    if not path and ("weekly" not in plan or prior):
+        return
+    if not path or "weekly" not in plan:
+        raise ValueError("缺少已登记的周定投方案")
+    try:
+        owner = load(Path(path))
+        expected = (
+            owner["known_at"],
+            owner["channel"],
+            owner["weekday"],
+            tuple(sorted((k, D(str(v))) for k, v in owner["amounts"].items())),
+        )
+        if weekly_identity(plan) != expected:
+            raise ValueError
+    except (AttributeError, ArithmeticError, KeyError, TypeError, ValueError, OSError):
+        raise ValueError("周定投与事前登记不一致") from None
+
+
+def weekly_identity(plan: Json) -> tuple[object, ...]:
+    """Lock the budget and share classes. Daily evidence may change, the plan may not."""
+    return (
+        plan["known_at"],
+        plan["weekly_channel"],
+        plan["weekly_day"],
+        tuple(sorted((leg["instrument"]["code"], D(leg["amount"])) for leg in plan["weekly"])),
+    )
+
+
+def validate_weekly(plan: Json, cut: datetime) -> None:
+    if (
+        set(plan) != {"known_at", "weekly_channel", "weekly_day", "weekly"}
+        or plan["weekly_channel"] != "支付宝"
+        or type(plan["weekly_day"]) is not int
+        or plan["weekly_day"] != 2
+        or clock(plan["known_at"]) >= cut
+        or not isinstance(plan["weekly"], list)
+        or len(plan["weekly"]) != 4
+    ):
+        raise ValueError("周定投约定未核实")
+    seen = set()
+    for leg in plan["weekly"]:
+        fund = leg["instrument"]
+        code = fund["code"]
+        if (
+            set(leg) != {"amount", "instrument"}
+            or not re.fullmatch(r"[0-9]{6}", code)
+            or code in seen
+            or fund["venue"] != "OTC"
+            or not re.fullmatch(r"[0-9]{1,6}(?:[.][0-9]{1,2})?", str(leg["amount"]))
+            or D(str(leg["amount"])) <= 0
+        ):
+            raise ValueError("周定投标的或预算无效")
+        seen.add(code)
 
 
 def admit(raw: Json, now: datetime) -> Json:
@@ -123,19 +196,37 @@ def admit(raw: Json, now: datetime) -> Json:
         or any(not at_cut(desc, cut) for desc in raw["directions"].values())
     ):
         raise ValueError("未通过当日真实证据及存储许可检查")
+    if "weekly" in raw["shadow_plan"]:
+        try:
+            validate_weekly(raw["shadow_plan"], cut)
+        except (KeyError, TypeError, AttributeError, ArithmeticError):
+            raise ValueError("周定投约定未核实") from None
     raw = closing_data(raw, cut)
-    plan = raw["shadow_plan"]
-    original = raw["original"]
-    regular = plan["regular"]
-    if (
-        not plan.get("known_at")
-        or clock(plan["known_at"]) >= cut
-        or regular["code"] != original["code"]
-        or not regular["dates"]
-        or sorted(set(regular["dates"])) != regular["dates"]
-        or D(regular["amount"]) <= 0
-    ):
-        raise ValueError("事前定投约定未核实")
+    plan: Json = raw["shadow_plan"]
+    if "weekly" in plan:
+        locked = plan
+    else:
+        original = raw["original"]
+        regular = plan["regular"]
+        if (
+            not plan.get("known_at")
+            or clock(plan["known_at"]) >= cut
+            or regular["code"] != original["code"]
+            or not regular["dates"]
+            or sorted(set(regular["dates"])) != regular["dates"]
+            or D(regular["amount"]) <= 0
+        ):
+            raise ValueError("事前定投约定未核实")
+        locked = {**regular, "instrument": original, "known_at": plan["known_at"]}
+    if "weekly" in plan:
+        universe = {f["code"]: f for f in raw.get("funds", [])}
+        for leg in plan["weekly"]:
+            fund = leg["instrument"]
+            other = universe.get(fund["code"])
+            if other is not None and (
+                other.get("terms") != fund.get("terms") or other.get("venue") != fund["venue"]
+            ):
+                raise ValueError("同一工具的渠道条款冲突")
     radar = sense(raw, cut)
     if (
         radar.get("blocked")
@@ -146,7 +237,7 @@ def admit(raw: Json, now: datetime) -> Json:
         or radar["amount_coverage"] != radar["coverage"][1]
     ):
         raise ValueError("行情或成交额未通过准入")
-    return {**regular, "instrument": original, "known_at": plan["known_at"]}
+    return locked
 
 
 def verified(state: Json, result: Json, first: bool, authorized: bool) -> None:

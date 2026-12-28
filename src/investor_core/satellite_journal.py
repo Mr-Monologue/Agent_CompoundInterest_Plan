@@ -24,7 +24,7 @@ from investor_core.satellite_radar import (
 from investor_core.satellite_replay import channel_at
 from investor_core.satellite_sources import REFERENCE, Feed
 from investor_core.satellite_value import report
-from investor_core.shadow_forward import admit, closing_data, four_weeks, verified
+from investor_core.shadow_forward import admit, closing_data, four_weeks, verified, weekly_identity
 from investor_core.shadow_quality import supplement
 
 DAILY = "今天市场有什么变化,有没有新机会,昨天的判断怎么样"
@@ -268,7 +268,8 @@ def ingest(state: Json, raw: Json, radar: Json, cut: datetime, timely: bool) -> 
                 state["invalid"][code].append(d)
     first_close = timely and today not in state["decisions"]
     if first_close or today in state["decisions"]:
-        for f in [*raw.get("funds", []), raw.get("original")]:
+        scheduled = [leg["instrument"] for leg in raw.get("shadow_plan", {}).get("weekly", [])]
+        for f in [*raw.get("funds", []), raw.get("original"), *scheduled]:
             if not f or not at_cut(f, cut):
                 continue
             t = f.get("terms")
@@ -427,7 +428,14 @@ def run(
         funds.append(fund)
     if plan:
         prior = state.get("admitted_plan")
-        if prior and any(prior[k] != plan[k] for k in ("code", "dates", "amount", "known_at")):
+        if prior and (
+            ("weekly" in prior) != ("weekly" in plan)
+            or (
+                weekly_identity(prior) != weekly_identity(plan)
+                if "weekly" in plan
+                else any(prior[k] != plan[k] for k in ("code", "dates", "amount", "known_at"))
+            )
+        ):
             raise ValueError("既有定投约定不可更换")
         if not prior and today not in state["decisions"]:
             state["admitted_plan"] = {**plan, "start": today}
@@ -589,10 +597,25 @@ def run(
                 return "缺少有效收盘报价"
             return gate(f, today, amount)
 
+        regular_status: Json
+        if "weekly" in plan:
+            blocks = {
+                leg["instrument"]["code"]: reason
+                for leg in plan["weekly"]
+                if (reason := tool_block(leg["instrument"], D(leg["amount"])))
+            }
+            regular_status = {
+                "regular_due": cut.weekday() == plan["weekly_day"],
+                "weekly_blocks": blocks,
+            }
+        else:
+            regular_status = {
+                "regular_due": today in plan["dates"],
+                "regular_block": tool_block(raw["original"], D(plan["amount"])),
+            }
         result["forward"]["admission"] = {
             "market": timely,
-            "regular_due": today in plan["dates"],
-            "regular_block": tool_block(raw["original"], D(plan["amount"])),
+            **regular_status,
             "satellite_blocks": {f["code"]: tool_block(f) for f in funds},
             "comparable": {
                 k: v.get("equity") is not None for k, v in result["comparison"]["paths"].items()

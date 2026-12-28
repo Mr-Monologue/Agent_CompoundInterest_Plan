@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import date
 from decimal import Decimal as D
 
 from investor_core.personal_brief import Json, money
@@ -367,12 +368,11 @@ def regular(state: Json) -> list[Json]:
     spec = state["policy"]["dca"] or state.get("admitted_plan")
     if not spec:
         return []
-    fund = spec["instrument"]
-    code = fund["code"]
+    weekly = "weekly" in spec
+    legs = spec["weekly"] if weekly else [spec]
     cash = CAPITAL
-    units = fees = D(0)
-    lots: list[tuple[str, D]] = []
-    amount = D(spec["amount"])
+    fees = D(0)
+    lots: dict[str, list[tuple[str, D]]] = {leg["instrument"]["code"]: [] for leg in legs}
     days = [d for d in state["days"] if d >= spec.get("start", "")]
     orders: list[Json] = []
     rows: list[Json] = []
@@ -381,53 +381,107 @@ def regular(state: Json) -> list[Json]:
             break
         actions = []
         for order in orders:
+            fund = order["instrument"]
+            code = fund["code"]
+            amount = order["amount"]
+            prefix = code + " " if weekly else ""
+            if order.get("cancelled"):
+                continue
             if i == order["apply"]:
-                actions.append("申请")
+                if weekly and i < order["price"]:
+                    terms = terms_on(state, code, day, order["terms"])
+                    reason = gate({**fund, "terms": terms}, day, amount)
+                    if reason or not same_terms(order["terms"], terms):
+                        order["cancelled"] = True
+                        actions.append(prefix + (reason or "条款变化"))
+                        continue
+                actions.append(prefix + "申请")
             if i == order["price"]:
                 terms = terms_on(state, code, day, order["terms"])
                 reason = gate({**fund, "terms": terms}, day, amount)
                 if reason or not same_terms(order["terms"], terms):
                     order["cancelled"] = True
-                    actions.append(reason or "条款变化")
+                    actions.append(prefix + (reason or "条款变化"))
                     continue
                 point = state["fills"].get(code, {}).get(day)
                 if not point or not comparable(state, code, day):
                     return rows
                 fee = amount * D(terms["buy_fee"])
-                lots.append((day, (amount - fee) / D(str(point.get("unit_nav", point["price"])))))
+                lots[code].append(
+                    (day, (amount - fee) / D(str(point.get("unit_nav", point["price"]))))
+                )
                 cash -= amount
                 fees += fee
-                actions.append("定投计价")
+                actions.append(prefix + "定投计价")
             if i == order["confirm"] and not order.get("cancelled"):
-                actions.append("确认")
-        reserved = amount * sum(o["price"] > i for o in orders)
-        if day in spec["dates"]:
-            t = terms_on(state, code, day, fund.get("terms") or {})
-            reason = gate({**fund, "terms": t}, day, amount)
-            if state.get("admitted_plan") and day not in state["decision_days"].get(code, []):
-                reason = "无按时定投收盘证据, 不补申请"
-            if reason or cash - reserved < amount:
-                actions.append(reason or "资金不足")
-            else:
-                price = i + lag(t)
-                orders.append(
-                    {"apply": i + 1, "price": price, "confirm": price + t["confirm"], "terms": t}
-                )
-                reserved += amount
-                actions.append("定投预留")
-        mark = state["marks"].get(code, {}).get(day)
-        units = sum(
-            (
-                qty * entitlement(mark, entry) if mark and "reinvest" in mark else qty
-                for entry, qty in lots
-            ),
-            D(0),
+                actions.append(prefix + "确认")
+        reserved = sum(
+            (o["amount"] for o in orders if o["price"] > i and not o.get("cancelled")), D(0)
         )
-        market = units * D(str(mark.get("unit_nav", mark["price"]))) if mark else D(0)
+        due = (
+            date.fromisoformat(day).weekday() == spec["weekly_day"]
+            if weekly
+            else day in spec["dates"]
+        )
+        if due:
+            eligible: list[Json] = []
+            for leg in legs:
+                fund = leg["instrument"]
+                code = fund["code"]
+                amount = D(str(leg["amount"]))
+                prefix = code + " " if weekly else ""
+                t = terms_on(state, code, day, fund.get("terms") or {})
+                reason = gate({**fund, "terms": t}, day, amount)
+                if state.get("admitted_plan") and day not in state["decision_days"].get(code, []):
+                    reason = "无按时定投收盘证据, 不补申请"
+                if reason:
+                    actions.append(prefix + reason)
+                    continue
+                price = i + lag(t)
+                eligible.append(
+                    dict(
+                        apply=i + 1,
+                        price=price,
+                        confirm=price + t["confirm"],
+                        terms=t,
+                        instrument=fund,
+                        amount=amount,
+                    )
+                )
+            required = sum((o["amount"] for o in eligible), D(0))
+            if required > cash - reserved:
+                actions.append("资金不足")
+            else:
+                orders.extend(eligible)
+                reserved += required
+                for o in eligible:
+                    actions.append((o["instrument"]["code"] + " " if weekly else "") + "定投预留")
+        market = D(0)
+        positions = {}
+        missing = False
+        for code, entries in lots.items():
+            mark = state["marks"].get(code, {}).get(day)
+            units = sum(
+                (
+                    qty * entitlement(mark, entry) if mark and "reinvest" in mark else qty
+                    for entry, qty in entries
+                ),
+                D(0),
+            )
+            value = units * D(str(mark.get("unit_nav", mark["price"]))) if mark else D(0)
+            market += value
+            if units:
+                valid = comparable(state, code, day)
+                missing = missing or not valid
+                positions[code] = {"units": str(units), "value": money(value) if valid else None}
         r = row(day, cash - reserved, reserved, market=D(money(market)), fees=fees)
-        if units and not comparable(state, code, day):
+        if missing:
             r.update(equity=None, missing=True)
-        r.update(actions=actions, units=str(units))
+        if weekly:
+            r["positions"] = positions
+        else:
+            r["units"] = str(units)
+        r["actions"] = actions
         rows.append(r)
     return rows
 

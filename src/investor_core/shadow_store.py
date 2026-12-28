@@ -164,7 +164,7 @@ def validate(root: Path) -> str:
 
 
 def pack(
-    root: Path, *, public_only: bool = False, allow_fixture: bool = False
+    root: Path, *, public_only: bool = False, allow_fixture: bool = False, migrating: bool = False
 ) -> bytes:
     account = validate(root)
     files = {}
@@ -182,6 +182,17 @@ def pack(
             files[name] = path.read_text(encoding="utf-8")
     if public_only:
         files = public_archive(files, allow_fixture=allow_fixture)
+        if migrating:
+            from investor_core.satellite_radar import clock
+            from investor_core.shadow_forward import check_mandate, validate_weekly
+
+            for name, content in files.items():
+                if name.startswith("book/snapshots/"):
+                    raw = json.loads(content)["raw"]
+                    plan = raw.get("shadow_plan") or {}
+                    if "weekly" in plan:
+                        check_mandate(raw, None)
+                        validate_weekly(plan, clock(raw["captured_at"]))
     payload = json.dumps(
         {"schema": 1, "account": account, "files": files}, sort_keys=True, ensure_ascii=False
     ).encode()
@@ -233,7 +244,10 @@ def seed(store: Objects, source: Path, pin: str | None = None) -> None:
     if pin and validate(source) != pin:
         raise ValueError(LOST)
     body = pack(
-        source, public_only=external(store, source), allow_fixture=isolated_fixture(store)
+        source,
+        public_only=external(store, source),
+        allow_fixture=isolated_fixture(store),
+        migrating=True,
     )
     if store.read() is not None:
         raise ValueError(CONFLICT)
