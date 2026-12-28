@@ -3455,3 +3455,5 @@ admission | 原包缺 source、known_at、live、archive_allowed、calendar_veri
 **7. 影响**　仅查询工具目录及公开文档，未发起额外行情请求。未充值、采购、写入真实账本、修改私有研究账户或冻结规则。生产 UNKNOWN。
 
 **8. 接续**　确认保护条件后按当时实际缺口继续，不追补已过交易日。首次判断、私有写入回读、正式起算仍未完成。保持 S04 授权边界。
+
+**S04 积分整改交付补证（2026-12-29 上海时间）**　[PR #271](https://github.com/Mr-Monologue/Agent_CompoundInterest_Plan/pull/271) 已合入 develop a998650。候选 a418f9d、测试合并 9cabfb8、合并结果同树 def4be958d0925b6451537cb251be514f2eae654。全库本地 1440 通过、14 跳过，[Ubuntu 1441 通过、13 跳过，Windows 1445 通过、9 跳过](https://github.com/Mr-Monologue/Agent_CompoundInterest_Plan/actions/runs/52331739071)。各两条警告。Ruff、mypy 149 文件、Windows PowerShell 解析通过。跨上海午夜后原 12 月 25 日 298.6 分及 28 日 298 分预留仍在，四份数据库文件摘要不变。未将日历换日当作到账证据，未启用未经核实的费用上界。未新增真实行情、决策或有效日。
