@@ -354,6 +354,10 @@ def fill_turnover_window(
         first = date.fromisoformat(days[0])
         # All alternatives must cover the same ten dates in one response.
         # Feed.read enforces the shared budget, including unsuccessful attempts.
+        # Prefer a weekday boundary to a Sunday start. Keep the three-request
+        # ceiling and validate the exact same ten sessions on every attempt.
+        if start.weekday() == 6 and start + timedelta(days=1) < first:
+            start += timedelta(days=1)
         for since in dict.fromkeys((start, first.replace(day=1), first)):
             try:
                 raw = feed.read(

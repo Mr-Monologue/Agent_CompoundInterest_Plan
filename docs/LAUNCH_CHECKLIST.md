@@ -3363,3 +3363,32 @@ Owner 本轮明确要求并批准将真实收盘决策和估值确认分开，�
 **7. 影响**　仅变更研究逻辑与工程记录，未写真实账户、未上传行情、未新增 Wind 行情调用。生产 UNKNOWN。
 
 **8. 接续**　真实首日须在当日通过原准入并持久化首判后回读。只给已锁定日期确认，不追补。S04 授权持续，不部署、不常驻。
+
+<a id="s04-entry"></a>
+### S04 正式收盘入口及首判核验（2026-12-28，上海时间）
+
+**1. 结论**　外部受阻。结束条件仍为正式准入、真实首判锁定、私有写入回读、确定起算日四项同时通过。均未达成。F 为 0 日，不追补。
+
+**2. 范围**　develop 1b3c121、feature 5239d63。仅补齐受保护宿主的输入准备、来源复核和准入包与原账户的完整性绑定。继续使用既有日历、策略、分时确认和归档。不以摘要代替授权。
+
+**3. 逐字段实测**　原账户私有 main 9524e23a2 只读恢复 8 版。临时副本 19:21:14 的 live 输入及当晚增量核验如下。无行情明细、个人标识或凭据入库。
+
+字段及对象 | 真实来源及原拒绝原因 | 复验结果
+---|---|---
+directions、paths.*.rows.day/price、calendar_basis、holidays | 上交所日历、新浪日线。510300、510500、588000、512800、512880、512010、512660、515070、515790、512480、512890、510880 及映射工具 159253、159525 | 11 月 30 日至 12 月 28 日共 21 个交易日，294 个收盘值匹配。日历与收盘检查通过
+gaps、amount、amount_source | 搜狐 hisHq 对 510300、512800、510500、512880、515070、512660、510880、512480、512890 以及东财和腾讯对 510300、512480 共 13 个 HTTPStatusError。七条已有替代。510300 和 512480 均缺 12 月 15、16、17、18、21、22、23、24、25、28 日成交额 | 两只用 12 月 14 日起的搜狐窗口补齐。14×10 个成交额核对当日新浪成交量与高低价边界。市场覆盖由 10/12 至 12/12，未认定跨源逐元相等
+basis、paths.*.basis、sources.actions-* | 顶层 ETF_PRICE_ONLY，14 条路径均缺总回报口径。天天基金 fhsp 分红拆分页按代码、摘要、除息日及拆分记录复核 | 14 个窗口均无分红拆分，限定该窗口构造 TOTAL_RETURN。另用正式解析器独立重验 14 页。存在公司行动或披露不全时拒绝该等价转换
+directory、basket、previous | 天天基金目录、概况及季度前十持仓，存在当前目录幸存偏差。512800、512890、512480 分别匹配 17、35、17 个，其中 13、31、13 个受请求预算限制，其余未入选原因包括跟踪不符、同季持仓不完整 | 159253 对应 512800、159525 对应 512890，各有 6 月末及 9 月末两季证据。仅覆盖已核验集合，不宣称全市场穷尽
+funds[].terms | [博时 159253](https://www.szse.cn/disclosure/notice/t20251203_617671.html)、[富国 159525](https://wap.fullgoal.com.cn/fundDetail/159525/index.html) 均为场内 ETF。[交易说明](https://investor.szse.cn/warning/activities/fundIntroduction/t20210104_584079.html) 无法证明适用券商资格、费率或实际溢价 | 两者各缺 known_at、cutoff、apply_delay、confirm、settle、sell_fee、sell、eligible、pricing、dividends、buy_fee、minimum、limit、buy、premium。逐只阻断，不传递给其他路径
+shadow_plan、weekly[].instrument、profile-*、terms、UNIT_NAV | 原 live 不带事前计划及四份概况。按原计划及天天基金 jbgk 补齐。lsjz 早次核查仅至 12 月 25 日。022463 开放、014978 和 000032 暂停、002340 限大额。公开状态不能证明支付宝实际受理 | 四笔缺完整渠道字段（同上除 premium），不假设零费。014978 依已确认暂停留现金，不替换。周一非定投日。准备包四只当日净值均待确认，不能用旧值填充
+admission | 原包缺 source、known_at、live、archive_allowed、calendar_verified、channels_verified、disclosures_verified、conflicts 及新包 close_binding。受保护入口未提供已授权完整包 | 日历、收盘、两项披露与来源结构通过候选检查。admit 与账户绑定分别拒绝缺证包。不得依靠手填布尔值或摘要通过
+
+**4. 入口**　宿主以原计划和已核验回包调用 shadow_entry.prepare_close、close_review。只有真实获准的宿主才能提供 admission 并使用 review_id 绑定原账户和完整证据，经受保护的 shadow_daily、satellite_journal.run 和归档复核。验收测试使用隔离数据及模拟时钟。分时确认只适用于已锁定的首判。
+
+**5. 交付**　方案已批准，代码已实现。tests/test_satellite_s04_entry.py 14 项通过。回归、审查、合并证据续记。发布、本机部署、生产验收不适用。
+
+**6. 欠项**　[新浪版权说明](https://corp.sina.com.cn/chn/copyright.html) 对受保护内容复制有限制，[东方财富协议第六条](https://about.eastmoney.com/home/protocol) 涉及交易所行情复制授权，未核实搜狐 hisHq 的外部版本化许可。这些材料不能直接推断所有独立研究成果均受限。现有正式快照必须保存逐日 day、price、amount、source、amount_source、known_at、持仓披露、来源凭证及估值结算依据。Wind 个人本地许可未覆盖上述第三方数据的云端逐值留存。需要数据方确认适用范围或同等覆盖的获准输入。渠道未知逐笔阻断。四周观察及后续评价待实际启动。
+
+**7. 影响**　未向私有库写入此次行情和判断，未新开账户，未调用 Wind，未改变冻结参数、实际持仓、预算或交易安排。生产 UNKNOWN。
+
+**8. 接续**　继续授权限于 S04。取得来源许可后，在合格当日重新核验，绑定原账户、锁定首判、回读，再按原规则确认净值和有效日。无常驻任务、部署或交易。
