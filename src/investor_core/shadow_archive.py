@@ -24,6 +24,7 @@ from investor_core.shadow_contract import (
     source_request,
     stamp,
 )
+from investor_core.shadow_entry import check_binding
 from investor_core.shadow_forward import check_payload
 from investor_core.shadow_quality import SSE_NOTICES, calendar
 
@@ -89,7 +90,7 @@ fields("instrument", "code known_at source terms venue")
 fields(
     "admission",
     """archive_allowed calendar_verified channels_verified conflicts disclosures_verified
-known_at live source valuation_only market_closed close_complete session_status
+known_at live source close_binding valuation_only market_closed close_complete session_status
 comparable market regular_block regular_due weekly_blocks satellite_blocks""",
 )
 fields(
@@ -577,6 +578,7 @@ def inspect(role: str, value: object) -> None:
                         "跟踪标的不符",
                         "方向映射或持仓缺失",
                         "报价缺失或冲突",
+                        "请求额度用尽",
                         "无份额跟踪证据",
                         "无跟踪标的",
                         "incomplete same-quarter holdings",
@@ -766,6 +768,7 @@ def _public_archive(files: dict[str, str], *, allow_fixture: bool) -> dict[str, 
             snapshot = snapshots.get("book/snapshots/" + result["evidence_id"] + ".json")
             if not snapshot or result["brief"].get("sources") != snapshot["sources"]:
                 raise ValueError(DENIED)
+            check_binding(snapshot, result["account_id"])
             report_name = "book/reports/" + result["record"].replace(chr(92), "/").split("/")[-1]
             if report_name in bound:
                 raise ValueError(DENIED)

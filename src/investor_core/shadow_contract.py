@@ -19,7 +19,9 @@ from investor_core.shadow_quality import SSE_NOTICES
 DENIED = "未核实的公开研究归档结构或来源, 已阻止外传"
 CODE = r"[0-9]{6}"
 DAY = r"20[0-9]{2}-[0-9]{2}-[0-9]{2}"
-SOURCE = rf"(?:catalog|fixture|(?:sina|sohu|profile|eastmoney|tencent)-{CODE}|top-{CODE}-{DAY})"
+SOURCE = (
+    rf"(?:catalog|fixture|(?:sina|sohu|profile|actions|eastmoney|tencent)-{CODE}|top-{CODE}-{DAY})"
+)
 STAMP = (
     DAY + r"T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?"
     r"(?:Z|[+-](?:0[0-9]|1[0-3]):[0-5][0-9]|[+-]14:00)"
@@ -31,6 +33,7 @@ EAST = "push2his.eastmoney.com/api/qt/stock/kline/get"
 TENCENT = "web.ifzq.gtimg.cn/appstock/app/fqkline/get"
 CATALOG = "fund.eastmoney.com/js/fundcode_search.js"
 TOP = "fundf10.eastmoney.com/FundArchivesDatas.aspx"
+ACTIONS = r"fundf10\.eastmoney\.com/fhsp_([0-9]{6})\.html"
 PROFILE = r"fundf10\.eastmoney\.com/jbgk_([0-9]{6})\.html"
 FIXTURE = "feed.invalid"
 
@@ -189,7 +192,7 @@ def source_request(value: dict[str, object]) -> tuple[str, dict[str, str]]:
         url = urlsplit(raw)
         route = url.netloc + url.path
         specification = ROUTES.get(route)
-        if matches(PROFILE, route):
+        if matches(PROFILE, route) or matches(ACTIONS, route):
             specification = {}
         pairs = parse_qsl(url.query, keep_blank_values=True, strict_parsing=True)
         params = dict(pairs)
@@ -224,6 +227,8 @@ def registered_source(key: str, value: dict[str, object]) -> bool:
         return True
     if not matches(r"[0-9a-f]{64}", value.get("sha256")):
         raise ValueError(DENIED)
+    if matches("actions-" + CODE, key) and route == f"fundf10.eastmoney.com/fhsp_{key[8:]}.html":
+        return False
     if key == "catalog" and route == CATALOG:
         return False
     if (
@@ -294,7 +299,7 @@ fields(
     "application confirmation pricing",
     lambda value: day(value) or value in ("NAV", "EXCHANGE_CLOSE"),
 )
-fields("digest evidence evidence_id id initial new ongoing due", digest)
+fields("close_binding digest evidence evidence_id id initial new ongoing due", digest)
 fields("sha256 session", pattern(r"[0-9a-f]{64}"))
 fields(
     "active archive_allowed buy sell eligible calendar_verified channels_verified "

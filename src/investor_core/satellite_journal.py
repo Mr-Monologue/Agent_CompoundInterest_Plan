@@ -24,6 +24,7 @@ from investor_core.satellite_radar import (
 from investor_core.satellite_replay import channel_at
 from investor_core.satellite_sources import REFERENCE, Feed
 from investor_core.satellite_value import report
+from investor_core.shadow_entry import check_binding
 from investor_core.shadow_forward import (
     admit,
     closing_data,
@@ -416,6 +417,8 @@ def run(
         raise ValueError("准入只适用于已恢复的真实账户")
     if state.get("admitted_plan") and approved_packet is None:
         raise ValueError("已准入账户缺少当日受保护数据, 暂停推进")
+    if approved_packet is not None:
+        check_binding(approved_packet, state["account"])
     receipt = bool(approved_packet and approved_packet.get("admission", {}).get("valuation_only"))
     if receipt and (not state.get("admitted_plan") or not state.get("days")):
         raise ValueError("没有已锁定的前瞻账户")
