@@ -519,7 +519,9 @@ def _daily_values(result: Json, day: date) -> tuple[str, str | None]:
             if key.upper() in ("WINDCODE", "WIND_CODE", "CODE", "SYMBOL")
         ):
             raise ValueError
-        if not re.fullmatch(day.isoformat() + r"(?:[ T]00:00:00(?:\.0+)?)?", row["TIME"]):
+        if not re.fullmatch(
+            day.isoformat() + r"(?:[ T]00:00:00(?:\.0+)?(?:\+08:00)?)?", row["TIME"]
+        ):
             raise ValueError
 
         def positive(field: str) -> Decimal:
@@ -551,7 +553,7 @@ def _daily_values(result: Json, day: date) -> tuple[str, str | None]:
             for entry in declarations
             if isinstance(entry, dict)
             for field, value in entry.items()
-            if field.upper() == "TURNOVER"
+            if field.upper() in ("TURNOVER", "TURNOVER 单位\uff1a")
         ]
         units.extend(
             col["unit"]
