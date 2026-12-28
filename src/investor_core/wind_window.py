@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sys
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -52,7 +53,9 @@ def _private(root: Path) -> None:
     ):
         raise PermissionError("需要授权的仓库外本地目录")
     root.mkdir(mode=0o700, exist_ok=True)
-    if os.name == "posix" and (root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o077):
+    if sys.platform != "win32" and (
+        root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o077
+    ):
         raise PermissionError("目录权限过宽")
 
 
