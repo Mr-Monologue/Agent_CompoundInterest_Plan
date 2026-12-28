@@ -34,6 +34,7 @@ QUESTIONS = {
 MAX_POINTS = 300
 POINT_SCALE = 1_000_000
 POINT_SCHEMA = 2
+DAILY_SCHEMA = 3
 PointValue = int | Decimal
 
 
@@ -62,7 +63,7 @@ def _now() -> datetime:
 
 
 class Points:
-    """One explicitly provisioned ledger per grant. No implicit reset or rollover."""
+    """Preserve legacy grants. Daily budgets require explicit dated evidence."""
 
     def __init__(self, path: Path):
         if not path.is_absolute() or not path.is_file():
@@ -77,9 +78,12 @@ class Points:
                 # Old clients interpret writes as whole points. Keep only a read-only view.
                 db.execute("ALTER TABLE attempts RENAME TO point_attempts")
                 self._mark_schema(db)
-            elif version != POINT_SCHEMA:
+            elif version not in (POINT_SCHEMA, DAILY_SCHEMA):
                 raise ValueError("积分账本版本不支持")
-            self._balance(db)
+            if version == DAILY_SCHEMA:
+                self._day(db, _now())
+            else:
+                self._balance(db)
 
     @staticmethod
     def _upgrade(db: sqlite3.Connection) -> None:
@@ -143,10 +147,125 @@ class Points:
             raise ValueError("积分账本异常")
         return ceiling - used - held, held, pending
 
+    @staticmethod
+    def _daily(db: sqlite3.Connection) -> bool:
+        return bool(db.execute("PRAGMA user_version").fetchone()[0] == DAILY_SCHEMA)
+
+    @staticmethod
+    def _day(db: sqlite3.Connection, now: datetime) -> tuple[int, dict[str, int]]:
+        today = now.astimezone(LOCAL).date().isoformat()
+        row = db.execute(
+            "SELECT points,observed,expires,rates,evidence FROM wind_grants WHERE day=?", (today,)
+        ).fetchone()
+        if not row:
+            return 0, {}
+        total, observed, expires, encoded, evidence = row
+        rates = json.loads(encoded)
+        if (
+            type(total) is not int
+            or not 0 < total <= MAX_POINTS * POINT_SCALE
+            or not re.fullmatch("[a-f0-9]{64}", evidence)
+            or not isinstance(rates, dict)
+            or not rates
+            or not rates.keys() <= FUND_READS.keys()
+            or any(type(n) is not int or not 0 < n <= total for n in rates.values())
+            or observed[:10] != today
+            or expires[:10] != today
+        ):
+            raise ValueError("当日赠分或计费凭证异常")
+        if not datetime.fromisoformat(observed) <= now < datetime.fromisoformat(expires):
+            return 0, {}
+        left = total
+        for probe, bound, actual, ok in db.execute(
+            "SELECT probe,reserved,actual,ok FROM attempts WHERE substr(started,1,10)=?", (today,)
+        ):
+            if (
+                probe not in rates
+                or bound != rates[probe]
+                or (actual is not None and (type(actual) is not int or not 0 <= actual <= bound))
+            ):
+                raise ValueError("预留或核销异常")
+            if ok != 1:
+                return 0, {}
+            left -= bound if actual is None else actual
+        if left < 0:
+            raise ValueError("当日积分异常")
+        return left, rates
+
+    def authorize_day(
+        self,
+        points: PointValue,
+        observed: datetime,
+        expires: datetime,
+        ceilings: dict[str, PointValue],
+        evidence: str,
+    ) -> None:
+        """Trusted host only: verified free balance and per-tool maxima, never estimated prices.
+
+        The digest identifies the host's reviewed tariff and entitlement record.
+        Switch explicitly on a fresh Shanghai day. Never rewrite existing attempts.
+        """
+        total = _units(points)
+        if (
+            not total
+            or not ceilings
+            or not ceilings.keys() <= FUND_READS.keys()
+            or not re.fullmatch("[0-9a-f]{64}", evidence)
+            or observed.utcoffset() is None
+            or expires.utcoffset() is None
+        ):
+            raise ValueError("缺少已核实赠分及单次计费上界")
+        rates = {k: _units(v) for k, v in ceilings.items()}
+        if any(not 0 < n <= total for n in rates.values()):
+            raise ValueError("单次积分上限无效")
+        observed, expires = observed.astimezone(LOCAL), expires.astimezone(LOCAL)
+        today = observed.date().isoformat()
+        with closing(sqlite3.connect(self.uri, uri=True)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            now = _now()
+            if (
+                observed.date() != expires.date()
+                or not observed <= now < expires
+                or db.execute(
+                    "SELECT 1 FROM attempts WHERE substr(started,1,10)>=?", (today,)
+                ).fetchone()
+            ):
+                raise ValueError("非新赠分日或当日已有请求")
+            if not self._daily(db):
+                self._balance(db)
+                db.execute(
+                    "CREATE TABLE wind_grants(day TEXT PRIMARY KEY,points INTEGER,"
+                    "observed TEXT,expires TEXT,rates TEXT,evidence TEXT UNIQUE)"
+                )
+                db.execute(f"PRAGMA user_version={DAILY_SCHEMA}")
+            if db.execute(
+                "SELECT 1 FROM wind_grants WHERE day>=? OR evidence=?", (today, evidence)
+            ).fetchone():
+                raise ValueError("重复或逆序的当日证据")
+            db.execute(
+                "INSERT INTO wind_grants VALUES (?,?,?,?,?,?)",
+                (
+                    today,
+                    total,
+                    observed.isoformat(),
+                    expires.isoformat(),
+                    json.dumps(rates, sort_keys=True),
+                    evidence,
+                ),
+            )
+
     def status(self) -> Json:
         with closing(sqlite3.connect(self.uri, uri=True)) as db, db:
             db.execute("BEGIN")
-            remaining, held, pending = self._balance(db)
+            daily = self._daily(db)
+            now = _now()
+            if daily:
+                remaining, _ = self._day(db, now)
+                held, pending = db.execute(
+                    "SELECT COALESCE(SUM(reserved),0),COUNT(*) FROM attempts WHERE actual IS NULL"
+                ).fetchone()
+            else:
+                remaining, held, pending = self._balance(db)
             calls, failed, actual = db.execute(
                 "SELECT COUNT(*), COUNT(CASE WHEN ok=0 THEN 1 END), COALESCE(SUM(actual),0) "
                 "FROM attempts"
@@ -158,23 +277,29 @@ class Points:
                 held=_points(held),
                 pending=pending,
                 available=_points(remaining),
-                gift_limit=0 if pending else _points(min(remaining, self._gift(db, _now()))),
+                gift_limit=_points(remaining)
+                if daily
+                else 0
+                if pending
+                else _points(min(remaining, self._gift(db, now))),
                 spent=None if pending else _points(actual),
             )
 
     def pending(self) -> Json | None:
+        rows = self.outstanding()
+        return rows[0] if rows else None
+
+    def outstanding(self) -> list[Json]:
         """Only expose the reservation metadata needed to match a billing receipt."""
         with closing(sqlite3.connect(self.uri, uri=True)) as db:
             db.row_factory = sqlite3.Row
             rows = db.execute(
-                "SELECT id, probe AS operation, started, reserved, ok FROM attempts "
-                "WHERE actual IS NULL"
+                "SELECT id, probe AS operation, started, reserved, ok FROM point_attempts "
+                "WHERE actual IS NULL ORDER BY started,point_attempts.rowid"
             ).fetchall()
-            if len(rows) > 1:
+            if len(rows) > 1 and not self._daily(db):
                 raise ValueError("积分账本异常")
-            if not rows:
-                return None
-            return {**dict(rows[0]), "reserved": _points(rows[0]["reserved"])}
+            return [{**dict(row), "reserved": _points(row["reserved"])} for row in rows]
 
     @staticmethod
     def _settlements(db: sqlite3.Connection) -> None:
@@ -198,7 +323,8 @@ class Points:
             db.execute("BEGIN IMMEDIATE")
             now = _now()
             if (
-                self._balance(db)[2]
+                self._daily(db)
+                or self._balance(db)[2]
                 or not observed <= now < expires
                 or observed.date() != expires.date()
             ):
@@ -242,12 +368,18 @@ class Points:
             raise ValueError("未核实工具或单次积分上限")
         with closing(sqlite3.connect(self.uri, uri=True)) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            available, _, pending = self._balance(db)
-            if pending or units > available:
-                raise ValueError("积分待核对或额度不足")
-            now = _now()
+            now = _now().astimezone(LOCAL)
             identifier = uuid.uuid4().hex
-            if live:
+            daily = self._daily(db)
+            if daily:
+                available, rates = self._day(db, now)
+                if not live or units != rates.get(probe) or units > available:
+                    raise ValueError("未核实本次上界、赠分不足或当日已停止")
+            else:
+                available, _, pending = self._balance(db)
+                if pending or units > available:
+                    raise ValueError("积分待核对或额度不足")
+            if live and not daily:
                 if units > self._gift(db, now):
                     raise ValueError("缺少当日可用赠分或需更新共享余额")
                 db.execute(
@@ -260,6 +392,26 @@ class Points:
                 (identifier, probe, now.isoformat(), units),
             )
             return identifier
+
+    def check_result(self, result: Json) -> None:
+        """In daily mode even a transport-successful denial must stop the batch."""
+        with closing(sqlite3.connect(self.uri, uri=True)) as db:
+            if not self._daily(db):
+                return
+        try:
+            (part,) = result["content"]
+            doc = json.loads(part["text"])
+            data = doc["data"]
+            if (
+                part["type"] != "text"
+                or doc.get("error")
+                or not isinstance(data, dict)
+                or data.get("error")
+                or not (data.get("rows") or data.get("data"))
+            ):
+                raise ValueError
+        except (ValueError, KeyError, TypeError, AttributeError):
+            raise ValueError("Wind 拒绝请求或回执不完整, 当日停止") from None
 
     def finish(self, identifier: str, ok: bool) -> None:
         with closing(sqlite3.connect(self.uri, uri=True)) as db, db:
@@ -494,6 +646,7 @@ def probe(
     ok = False
     try:
         result = _request(payload, key)
+        ledger.check_result(result)
         ok = True
         return result
     finally:
