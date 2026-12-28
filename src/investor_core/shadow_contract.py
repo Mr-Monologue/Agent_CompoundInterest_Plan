@@ -299,6 +299,7 @@ fields("sha256 session", pattern(r"[0-9a-f]{64}"))
 fields(
     "active archive_allowed buy sell eligible calendar_verified channels_verified "
     "disclosures_verified complete close_complete close_confirmed closed final is_final "
+    "valuation_only "
     "market_closed funded historical_membership horizon_complete live price_only public_only "
     "regular_due selected simulation_only wrong_20",
     boolean,
