@@ -278,6 +278,8 @@ def fields(names: str, rule: Rule) -> None:
         SCALARS[name] = rule
 
 
+fields("weekly_channel", exact("支付宝"))
+fields("weekly_day", exact(2))
 fields("code direction proxy reference priority public_code", pattern(CODE))
 fields(
     "day days dates valuation asof available cancel_on control_end earliest_pricing end "

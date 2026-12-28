@@ -79,14 +79,18 @@ fields(
     """allocation arm entry exit horizon invalidate principal reference risk signal_life
 stop trail version windows""",
 )
-fields("shadow_plan", "known_at priority regular")
-fields("admitted_plan dca", "amount code dates instrument known_at start")
+fields("shadow_plan", "known_at priority regular weekly weekly_day weekly_channel")
+fields("weekly", "amount instrument")
+fields(
+    "admitted_plan", "amount code dates instrument known_at start weekly weekly_day weekly_channel"
+)
+fields("dca", "amount code dates instrument known_at start")
 fields("instrument", "code known_at source terms venue")
 fields(
     "admission",
     """archive_allowed calendar_verified channels_verified conflicts disclosures_verified
 known_at live source market_closed close_complete session_status
-comparable market regular_block regular_due satellite_blocks""",
+comparable market regular_block regular_due weekly_blocks satellite_blocks""",
 )
 fields(
     "series",
@@ -230,6 +234,7 @@ MAPS = {
     "invalid": (CODE, "trading_day"),
     "retained": (CODE, "trading_day"),
     "basis_gaps": (CODE, "trading_day"),
+    "weekly_blocks": (CODE, "public_reason"),
     "satellite_blocks": (CODE, "public_reason"),
     "gaps": (rf"{SOURCE}|{CODE}", "public_reason"),
     "excluded": (CODE, "public_reason"),
@@ -237,6 +242,7 @@ MAPS = {
 # Lists are a declared container kind, not a way to smuggle a collection
 # into a scalar slot. Some result roles are an intentional union (e.g. cash).
 LIST_ROLES = {
+    "weekly",
     "actions",
     "all",
     "alternatives",
@@ -481,7 +487,8 @@ def checked_sources(raw: Json, history: History | None = None) -> set[str]:
         if not isinstance(instrument, dict) or instrument.get("code") in codes:
             raise ValueError(DENIED)
         codes.add(instrument.get("code"))
-    for instrument in [*raw.get("funds", []), raw.get("original")]:
+    weekly = [leg["instrument"] for leg in raw.get("shadow_plan", {}).get("weekly", [])]
+    for instrument in [*raw.get("funds", []), raw.get("original"), *weekly]:
         if instrument is not None:
             source = instrument.get("source")
             code = instrument.get("code")
