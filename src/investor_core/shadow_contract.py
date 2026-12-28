@@ -20,7 +20,8 @@ DENIED = "未核实的公开研究归档结构或来源, 已阻止外传"
 CODE = r"[0-9]{6}"
 DAY = r"20[0-9]{2}-[0-9]{2}-[0-9]{2}"
 SOURCE = (
-    rf"(?:catalog|fixture|(?:sina|sohu|profile|actions|eastmoney|tencent)-{CODE}|top-{CODE}-{DAY})"
+    r"(?:catalog|fixture|(?:wind|sina|sohu|profile|actions|eastmoney|tencent)"
+    rf"-{CODE}|top-{CODE}-{DAY})"
 )
 STAMP = (
     DAY + r"T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?"
@@ -137,6 +138,7 @@ def count_param(value: object) -> bool:
 # The URL is a structured request, not free text. Each route has its own
 # parameter grammar; optional parameters preserve legacy public receipts.
 ROUTES: dict[str, dict[str, Rule]] = {
+    "mcp.windalice.com/vserver_fund_data/mcp/": {},
     SINA: {
         "symbol": pattern(r"(?:sh|sz)" + CODE),
         "scale": exact("240"),
@@ -227,6 +229,11 @@ def registered_source(key: str, value: dict[str, object]) -> bool:
         return True
     if not matches(r"[0-9a-f]{64}", value.get("sha256")):
         raise ValueError(DENIED)
+    if (
+        matches("wind-" + CODE, key)
+        and value["url"] == "https://mcp.windalice.com/vserver_fund_data/mcp/"
+    ):
+        return True
     if matches("actions-" + CODE, key) and route == f"fundf10.eastmoney.com/fhsp_{key[8:]}.html":
         return False
     if key == "catalog" and route == CATALOG:
@@ -302,7 +309,7 @@ fields(
 fields("close_binding digest evidence evidence_id id initial new ongoing due", digest)
 fields("sha256 session", pattern(r"[0-9a-f]{64}"))
 fields(
-    "active archive_allowed buy sell eligible calendar_verified channels_verified "
+    "wind_robust active archive_allowed buy sell eligible calendar_verified channels_verified "
     "disclosures_verified complete close_complete close_confirmed closed final is_final "
     "valuation_only "
     "market_closed funded historical_membership horizon_complete live price_only public_only "
@@ -318,6 +325,7 @@ fields(
     integer,
 )
 fields(
+    "volume "
     "account_end account_principal account_return_pct amount arm before_explicit_fees buy_fee "
     "candidate_vs_reference_pp cash_control cash_interest change_pct concentration delta "
     "distribution "

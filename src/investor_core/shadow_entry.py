@@ -220,12 +220,19 @@ def review_id(packet: Json, account: str) -> str:
 def check_binding(packet: Json, account: str) -> None:
     """Recheck the host's reviewed digest at ingestion and on archive readback."""
     sources = packet.get("sources", {})
+    wind_codes = {k[5:] for k in sources if k.startswith("wind-")}
+    if wind_codes:
+        from investor_core.wind_entry import verify_wind
+
+        verify_wind(packet)
     receipts = {k[8:] for k in sources if k.startswith("actions-")}
-    if not receipts and "close_binding" not in packet.get("admission", {}):
+    if not wind_codes and not receipts and "close_binding" not in packet.get("admission", {}):
         return
-    required = set(packet["directions"]) | {
-        f["code"] for f in packet.get("funds", []) if f["venue"] == "ETF"
-    }
+    required = (
+        wind_codes
+        | set(packet["directions"])
+        | {f["code"] for f in packet.get("funds", []) if f["venue"] == "ETF"}
+    )
     if (
         not account
         or required != receipts
