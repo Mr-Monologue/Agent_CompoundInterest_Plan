@@ -3484,3 +3484,5 @@ admission | 原包缺 source、known_at、live、archive_allowed、calendar_veri
 **7. 影响**　只更新私有研究账户及本地隔离数据。未向工程仓库提交原始行情、个人资料、密钥或原账本。未改变实盘交易、策略和预算。生产 UNKNOWN。
 
 **8. 接续**　从私有归档原始首判快照接续，先查已确认项，不重做判断。新日独立收盘，不补历史。持续授权限 S04。
+
+**S04 首判交付核树（2026-12-29 上海时间）**　[PR #272](https://github.com/Mr-Monologue/Agent_CompoundInterest_Plan/pull/272) 已合入 develop edb418d。feature 3cceb36、测试合并 dfcdff0 和实际合并树均为 ac4dca328a77c3a952f57f298fcfedc44077e90b。最终候选本地全库 1444 通过、14 跳过。[双平台 CI](https://github.com/Mr-Monologue/Agent_CompoundInterest_Plan/actions/runs/52511762214) Ubuntu 1445 通过、13 跳过，Windows 1449 通过、9 跳过。各有 2 条警告。Ruff、mypy 及 Windows 解析通过。未发布、未部署。19:50 再查天天基金 lsjz，000032、014978 最新均为 12 月 28 日。002340、022463 已确认。下次只对待确认项取 12 月 29 日对应净值，以实际披露时间调用 wind_confirmation，复核原决策及私有索引不变。不得用最新一条替代目标日期。起算未确认，有效 0 日。
