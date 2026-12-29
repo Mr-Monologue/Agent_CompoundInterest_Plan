@@ -170,3 +170,42 @@ def test_invalid_units_or_zone(vault, isolated, ledger, bad):
     install(isolated, change)
     with pytest.raises(ValueError):
         window.collect(vault, ledger, bound=1)
+
+
+def test_server_metered_no_balance_or_reconciliation(vault, isolated, ledger):
+    old = ledger.reserve("etf_daily", 298, live=True)
+    ledger.finish(old, True)
+    before = ledger.status()
+    calls = install(isolated)
+    for path in (vault, vault, vault.parent / "second"):
+        assert len(window.collect(path, ledger, server_metered=True)) == 21
+    assert len(calls) == 2
+    assert ledger.status() == before
+    assert ledger.pending()["id"] == old
+    assert ledger.server_status() == dict(calls=2, failed=0, pending=2, spent=None)
+
+
+def test_server_denied_once(vault, isolated, ledger):
+    calls = isolated(lambda request: httpx.Response(429))
+    with pytest.raises(ValueError):
+        window.collect(vault, ledger, server_metered=True)
+    assert len(calls) == 1
+    assert ledger.server_status() == dict(calls=1, failed=1, pending=1, spent=None)
+    assert not list(vault.glob("*.json"))
+
+
+def test_late_server_receipt_never_changes_reservations(vault, isolated, ledger):
+    from decimal import Decimal
+
+    calls = install(isolated)
+    before = ledger.status()
+    window.collect(vault, ledger, server_metered=True)
+    identifier = json.loads(calls[0].content)["id"]
+    ledger.reconcile(identifier, Decimal("0.6"), "c" * 64)
+    assert ledger.server_status() == dict(calls=1, failed=0, pending=0, spent=0.6)
+    assert before == ledger.status()
+    with pytest.raises(ValueError):
+        ledger.reconcile(identifier, 1, "d" * 64)
+    with pytest.raises(ValueError):
+        window.collect(vault.parent / "another", ledger, bound=300, server_metered=True)
+    assert len(calls) == 1

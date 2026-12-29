@@ -201,3 +201,23 @@ def test_incremental_nav_budget(monkeypatch, tmp_path):
     with pytest.raises(ValueError):
         read()
     assert len(calls) == 1
+
+
+def test_single_nav_labeled_day_not_establishment():
+    data, days, _, _ = nav("002340")
+    doc = json.loads(data["content"][0]["text"])
+    table = doc["data"]["data"][0]
+    table["columns"].append(dict(name="基金成立日"))
+    table["rows"][0].append("2001-01-01")
+
+    def read(label):
+        table["columns"][2]["name"] = label
+        data["content"][0]["text"] = json.dumps(doc)
+        return entry.wind.nav_values(data, days, "002340")
+
+    assert read("2026年12月28日的单位净值") == {DAYS[-1]: "1.2"}
+    with pytest.raises(ValueError):
+        read("2026年12月27日的单位净值")
+    table["columns"][1]["name"] = "成立日"
+    with pytest.raises(ValueError):
+        read("2026年12月28日的单位净值")

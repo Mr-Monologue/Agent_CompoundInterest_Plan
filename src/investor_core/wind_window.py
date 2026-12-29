@@ -63,7 +63,12 @@ def _private(root: Path) -> None:
 
 
 def _fetch(
-    root: Path, ledger: wind.Points, days: list[date], bound: wind.PointValue, symbol: str = CODE
+    root: Path,
+    ledger: wind.Points,
+    days: list[date],
+    bound: wind.PointValue | None,
+    symbol: str = CODE,
+    server_metered: bool = False,
 ) -> None:
     binding = Path(os.environ.get("INVESTOR_WIND_LEDGER", ""))
     if (
@@ -74,7 +79,7 @@ def _fetch(
         raise PermissionError("免费计划或账本未绑定")
     key = wind._credential()
     args = _args(days, symbol)
-    identifier = ledger.reserve("etf_daily", bound, live=True)
+    identifier = ledger.begin_read("etf_daily", args, bound, server_metered)
     ok = False
     try:
         payload = dict(
@@ -84,7 +89,7 @@ def _fetch(
             params=dict(name="get_fund_kline", arguments=args, _meta={"clientVersion": "4.0.0"}),
         )
         result = wind._request(payload, key)
-        ledger.check_result(result)
+        ledger.check_result(result, server_metered=server_metered)
         # Preserve the original tool result, including the exact content text. No headers.
         body = json.dumps(
             dict(args=args, received=wind._now().isoformat(), result=result), ensure_ascii=False
@@ -195,9 +200,14 @@ def _load(root: Path, symbol: str = CODE, *, cut: datetime | None = None) -> dic
 
 
 def collect(
-    root: Path, ledger: wind.Points, *, bound: wind.PointValue | None = None, symbol: str = CODE
+    root: Path,
+    ledger: wind.Points,
+    *,
+    bound: wind.PointValue | None = None,
+    symbol: str = CODE,
+    server_metered: bool = False,
 ) -> dict[str, Json]:
-    """Replay by default. With an explicit bound request at most one missing run."""
+    """Replay by default. Fetch at most one missing interval when explicitly enabled."""
     _private(root)
     now = wind._now()
     days = sessions(now.date() - timedelta(days=int(now.hour < 15)))
@@ -208,8 +218,8 @@ def collect(
             missing.append(day)
         elif missing:
             break
-    if missing and bound is not None:
-        _fetch(root, ledger, missing, bound, symbol)
+    if missing and (bound is not None or server_metered):
+        _fetch(root, ledger, missing, bound, symbol, server_metered)
         rows = _load(root, symbol)
     return {str(d): rows[str(d)] for d in days if str(d) in rows}
 
