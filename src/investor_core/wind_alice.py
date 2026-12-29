@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -393,10 +394,55 @@ class Points:
             )
             return identifier
 
-    def check_result(self, result: Json) -> None:
+    def begin_read(
+        self, operation: str, args: Json, bound: PointValue | None, server_metered: bool
+    ) -> str:
+        """For explicitly authorized fund reads, log the attempt without reserving points."""
+        if not server_metered:
+            return self.reserve(operation, bound, live=True)
+        if operation not in FUND_READS or bound is not None or server_metered is not True:
+            raise ValueError("服务端计量只适用于无本地预留的只读基金请求")
+        identifier = "read-" + uuid.uuid4().hex
+        with closing(sqlite3.connect(self.uri, uri=True)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS server_reads("
+                "id TEXT PRIMARY KEY, probe TEXT, started TEXT, request_digest TEXT, "
+                "ok INTEGER, actual INTEGER, receipt TEXT UNIQUE)"
+            )
+            db.execute(
+                "INSERT INTO server_reads VALUES(?,?,?,?,NULL,NULL,NULL)",
+                (
+                    identifier,
+                    operation,
+                    _now().isoformat(),
+                    hashlib.sha256(json.dumps(args, sort_keys=True).encode()).hexdigest(),
+                ),
+            )
+        return identifier
+
+    def server_status(self) -> Json:
+        """Separate server-metered calls from the legacy reservation balance."""
+        with closing(sqlite3.connect(self.uri, uri=True)) as db:
+            if not db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='server_reads'"
+            ).fetchone():
+                return dict(calls=0, failed=0, pending=0, spent=None)
+            calls, failed, pending, total = db.execute(
+                "SELECT COUNT(*),COUNT(CASE WHEN ok=0 THEN 1 END),"
+                "COUNT(*)-COUNT(actual),SUM(actual) FROM server_reads"
+            ).fetchone()
+            return dict(
+                calls=calls,
+                failed=failed,
+                pending=pending,
+                spent=None if pending or total is None else _points(total),
+            )
+
+    def check_result(self, result: Json, *, server_metered: bool = False) -> None:
         """In daily mode even a transport-successful denial must stop the batch."""
         with closing(sqlite3.connect(self.uri, uri=True)) as db:
-            if not self._daily(db):
+            if not server_metered and not self._daily(db):
                 return
         try:
             (part,) = result["content"]
@@ -417,7 +463,9 @@ class Points:
         with closing(sqlite3.connect(self.uri, uri=True)) as db, db:
             if (
                 db.execute(
-                    "UPDATE point_attempts SET ok=? WHERE id=? AND ok IS NULL",
+                    "UPDATE server_reads SET ok=? WHERE id=? AND ok IS NULL"
+                    if identifier.startswith("read-")
+                    else "UPDATE point_attempts SET ok=? WHERE id=? AND ok IS NULL",
                     (int(ok), identifier),
                 ).rowcount
                 != 1
@@ -439,9 +487,27 @@ class Points:
         with closing(sqlite3.connect(self.uri, uri=True)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             settled = _now()
+            server = identifier.startswith("read-")
+            has_server = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='server_reads'"
+            ).fetchone()
+            if server and not has_server:
+                raise ValueError("无此服务端请求")
+            if (
+                has_server
+                and db.execute(
+                    "SELECT 1 FROM server_reads WHERE receipt=? UNION ALL "
+                    "SELECT 1 FROM attempts WHERE receipt=?",
+                    (receipt_digest, receipt_digest),
+                ).fetchone()
+            ):
+                raise sqlite3.IntegrityError("重复积分回执")
             if charged_at is not None:
                 row = db.execute(
-                    "SELECT started FROM attempts WHERE id=?", (identifier,)
+                    "SELECT started FROM server_reads WHERE id=?"
+                    if server
+                    else "SELECT started FROM attempts WHERE id=?",
+                    (identifier,),
                 ).fetchone()
                 if (
                     not row
@@ -451,6 +517,21 @@ class Points:
                 ):
                     raise ValueError("账单时间无效")
                 settled = charged_at.astimezone(LOCAL)
+            if server:
+                if (
+                    db.execute(
+                        "UPDATE server_reads SET actual=?, receipt=? WHERE id=? AND actual IS NULL "
+                        "AND ok IS NOT NULL",
+                        (units, receipt_digest, identifier),
+                    ).rowcount
+                    != 1
+                ):
+                    raise ValueError("服务端请求未完成或已核销")
+                self._settlements(db)
+                db.execute(
+                    "INSERT INTO settlements VALUES (?,?)", (identifier, settled.isoformat())
+                )
+                return
             if (
                 db.execute(
                     "UPDATE point_attempts SET actual=?, receipt=? WHERE id=? AND actual IS NULL "
@@ -571,8 +652,9 @@ def probe(
     day: date | None = None,
     start: date | None = None,
     fund: str = "001532",
+    server_metered: bool = False,
 ) -> Json:
-    """Run one approved read after free-only entitlement and upper bound verification."""
+    """Run one approved read without any purchase or retry."""
     if fund != "001532" and (fund not in WEEKLY_CODES or operation != "nav_series"):
         raise ValueError("未登记的定投净值请求")
     key = _credential()
@@ -636,7 +718,7 @@ def probe(
         args = {"question": QUESTIONS[operation], "topK": 1}
     else:
         raise ValueError("不支持的抽查")
-    identifier = ledger.reserve(operation, verified_bound, live=True)
+    identifier = ledger.begin_read(operation, args, verified_bound, server_metered)
     payload = {
         "jsonrpc": "2.0",
         "id": identifier,
@@ -646,7 +728,7 @@ def probe(
     ok = False
     try:
         result = _request(payload, key)
-        ledger.check_result(result)
+        ledger.check_result(result, server_metered=server_metered)
         ok = True
         return result
     finally:
@@ -889,12 +971,16 @@ def nav_values(result: Json, days: list[date], fund: str) -> dict[str, str]:
             return rf"{d.year}年0?{d.month}月0?{d.day}日"
 
         label = rf"{stamp(days[0])}至{stamp(days[-1])}每日的单位净值"
+        metadata = {"证券简称", "基金简称", "单位净值币种"}
+        if len(days) == 1 and fund in WEEKLY_CODES:
+            label = rf"(?:{label}|{stamp(days[0])}的单位净值)"
+            metadata.add("基金成立日")
         (nav,) = [n for n in names if n == "单位净值" or re.fullmatch(label, n)]
         (code,) = set(names) & {"WIND代码", "代码", "基金代码", "证券代码", "WINDCODE", "WIND_CODE"}
         (day_col,) = set(names) & {"日期", "净值日期", "交易日期"}
         if (
             len(set(names)) != len(names)
-            or set(names) - {code, nav, day_col, "证券简称", "基金简称", "单位净值币种"}
+            or set(names) - {code, nav, day_col} - metadata
             or not isinstance(table["rows"], list)
         ):
             raise ValueError
