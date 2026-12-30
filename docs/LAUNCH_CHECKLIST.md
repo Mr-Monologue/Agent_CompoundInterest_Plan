@@ -3498,3 +3498,7 @@ admission | 原包缺 source、known_at、live、archive_allowed、calendar_veri
 6. 欠项　首判复核回读、持续真实观察与四周评价分开报告。漏判不追补。
 7. 影响　不改实盘、账户预算、历史判断和原始成交。研究账户只追加确认记录。工程仓库不保存私人原始证据。
 8. 接续　检查私有归档最新序号、verified_start、verified_days、pending_valuation、tracking_nav 和原始决策证据。日后净值只结算对应日期和标的。所有真实操作须核对原账户及原账本。
+
+**S04-NAV-2 正式回读（2026-12-30 12:26:32，上海时间）**　[PR #273](https://github.com/Mr-Monologue/Agent_CompoundInterest_Plan/pull/273) 已合入 develop 04ad35a，候选 295e007、测试合并 cb79e46 和最终树均为 1b9e0a4afe603832cd19ae79514d6471fb801cc2。专项 537 通过，最终关联测试 40 通过，本地全库 1449 通过 14 跳过。[CI](https://github.com/Mr-Monologue/Agent_CompoundInterest_Plan/actions/runs/52675851140) Ubuntu 1450 通过 13 跳过，Windows 1454 通过 9 跳过，均有 2 条警告。Ruff、mypy 149 文件及 PowerShell 解析通过。
+
+原私有研究账户从 11 版追加至 12 版，独立回读确认原索引逐字节一致，决策及价格、资金与交易历史未改，重复复核无新增。七问显示有效 1 日。首判 2026-12-29 19:29:28，四路径各 10000 元现金，零持仓、预留、应收及成交动作。verified_start=2026-12-29，verified_days=1。014978 的 12 月 29 日净值仅在 tracking_nav，未确认，不得填充。未新增 12 月 30 日判断。窗口至 2027-01-25。限期会话任务已登记，上海时间 18:30 检查当日收盘，11:30 和 22:30 仅跟进披露，首轮 12 月 30 日 18:30，实际运行须逐次核验。无常驻服务、生产部署、实盘或充值。效果未验收。
