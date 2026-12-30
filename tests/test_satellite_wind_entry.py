@@ -94,7 +94,9 @@ def nav(code):
         body,
     )
     ref = {
-        DAYS[-1]: dict(code=code, source="eastmoney", known_at=STAMP, nav="1.2", distribution="0")
+        DAYS[-1]: dict(
+            code=code, day=DAYS[-1], source="eastmoney", known_at=STAMP, nav="1.2", distribution="0"
+        )
     }
     return result, days, ref, actions
 
@@ -117,7 +119,8 @@ def test_real_route_simulated(evidence, monkeypatch):
     assert all(r["source"] == "wind-" + c for c, p in locked["paths"].items() for r in p["rows"])
     assert locked == entry.wind_close(*evidence)
     result = step(root, locked)
-    assert result["forward"]["verified_days"] == 0
+    assert result["forward"]["verified_days"] == 1
+    assert result["forward"]["tracking_nav"]
     packet = entry.wind_confirmation(
         locked, account, CUT + timedelta(minutes=15), {c: nav(c) for c in entry.wind.WEEKLY_CODES}
     )
@@ -221,3 +224,56 @@ def test_single_nav_labeled_day_not_establishment():
     table["columns"][1]["name"] = "成立日"
     with pytest.raises(ValueError):
         read("2026年12月28日的单位净值")
+
+
+def test_dual_code_nav_is_only_a_candidate():
+    data, days, reference, actions = nav("014978")
+    doc = json.loads(data["content"][0]["text"])
+    table = doc["data"]["data"][0]
+    table["columns"][2]["name"] = "2026年12月28日单位净值"
+    table["columns"].insert(0, dict(name="Wind代码"))
+    table["rows"][0].insert(0, "014978.OF")
+    table["rows"][0][1] = "014978"
+    data["content"][0]["text"] = json.dumps(doc)
+    assert entry.wind.nav_values(data, days, "014978") == {DAYS[-1]: "1.2"}
+    ref = reference[DAYS[-1]]
+    ref["day"] = "2026-12-27"
+    with pytest.raises(ValueError):
+        entry.nav_path("014978", data, days, reference, actions, CUT)
+    table["rows"][0][0] = "000032.OF"
+    data["content"][0]["text"] = json.dumps(doc)
+    with pytest.raises(ValueError):
+        entry.wind.nav_values(data, days, "014978")
+
+
+def test_disclosure_clock():
+    data, days, reference, actions = nav("014978")
+    point = reference[DAYS[-1]]
+    point.update(day=DAYS[-1], retrieved_at=STAMP, disclosed_at=STAMP, query_date=DAYS[-1])
+    row = entry.nav_path("014978", data, days, reference, actions, CUT)["rows"][0]
+    assert row["disclosed_at"] == STAMP and row["retrieved_at"] == STAMP
+    point["manager"] = {"day": "2026-12-27", "nav": "1.2", "code": "014978"}
+    with pytest.raises(ValueError):
+        entry.nav_path("014978", data, days, reference, actions, CUT)
+    point.pop("manager")
+    point["disclosed_at"] = (CUT + timedelta(minutes=1)).isoformat()
+    with pytest.raises(ValueError):
+        entry.nav_path("014978", data, days, reference, actions, CUT)
+
+
+def test_manager_required_for_disputed_price():
+    result, _, reference, actions = nav("014978")
+    stamp = "2026-12-30T11:00:00+08:00"
+    day = "2026-12-29"
+    result["content"][0]["text"] = result["content"][0]["text"].replace(DAYS[-1], day)
+    fact = reference[DAYS[-1]]
+    fact.update(day=day, known_at=stamp)
+    actions[0].update(retrieved_at=stamp)
+    args = ("014978", result, [date.fromisoformat(day)], {day: fact}, actions, clock(stamp))
+    with pytest.raises(ValueError):
+        entry.nav_path(*args)
+    fact["manager"] = {**fact, "source": "manager"}
+    assert entry.nav_path(*args)["rows"][0]["manager_verified"]
+    fact["manager"]["nav"] = "1.1"
+    with pytest.raises(ValueError):
+        entry.nav_path(*args)

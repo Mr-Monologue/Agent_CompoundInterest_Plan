@@ -53,7 +53,7 @@ fields(
     "state",
     """account admitted_plan calendar_conflicts calendar_gaps channels days decision_days
 decisions events fills holidays initial invalid marks policy price_observations public_watch signals
-verified views pending_valuation confirmed_by""",
+verified views tracking_nav pending_valuation confirmed_by""",
 )
 fields(
     "reports result",
@@ -90,7 +90,8 @@ fields("instrument", "code known_at source terms venue")
 fields(
     "admission",
     """archive_allowed calendar_verified channels_verified conflicts disclosures_verified
-known_at live source close_binding valuation_only market_closed close_complete session_status
+known_at live source close_binding locked_day valuation_only
+market_closed close_complete session_status
 comparable market regular_block regular_due weekly_blocks satellite_blocks""",
 )
 fields(
@@ -100,7 +101,8 @@ fields(
 )
 fields(
     "rows",
-    """volume amount amount_source basis day distribution known_at price source unit_nav reinvest
+    """query_date retrieved_at disclosed_at manager_verified
+volume amount amount_source basis day distribution known_at price source unit_nav reinvest
 complete is_final final closed close_confirmed status""",
 )
 fields("provider", "retrieved_at sha256 url")
@@ -157,7 +159,8 @@ fields("tool", "admitted blocked earliest_pricing family proxy selected")
 fields(
     "forward",
     """admission coverage_gaps evidence first_capture four_weeks on_time_public_days reason
-unavailable_requests verified_days verified_start pending_valuation confirmed_by""",
+unavailable_requests verified_days verified_start tracking_nav dependency_rule reviewed_at
+pending_valuation confirmed_by""",
 )
 fields("four_weeks", "comparison missing start status through")
 fields("last_review", "day items source")
@@ -226,6 +229,7 @@ MAPS = {
     "daily_views": (DAY, "prices"),
     "prices": (DAY, "public_number"),
     "reinvest": (DAY, "public_number"),
+    "tracking_nav": (DAY, "nav_requirements"),
     "pending_valuation": (DAY, "nav_requirements"),
     "nav_requirements": (CODE, "data_version"),
     "confirmed_by": (DAY, "evidence_id"),

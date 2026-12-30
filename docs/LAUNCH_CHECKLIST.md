@@ -3486,3 +3486,15 @@ admission | 原包缺 source、known_at、live、archive_allowed、calendar_veri
 **8. 接续**　从私有归档原始首判快照接续，先查已确认项，不重做判断。新日独立收盘，不补历史。持续授权限 S04。
 
 **S04 首判交付核树（2026-12-29 上海时间）**　[PR #272](https://github.com/Mr-Monologue/Agent_CompoundInterest_Plan/pull/272) 已合入 develop edb418d。feature 3cceb36、测试合并 dfcdff0 和实际合并树均为 ac4dca328a77c3a952f57f298fcfedc44077e90b。最终候选本地全库 1444 通过、14 跳过。[双平台 CI](https://github.com/Mr-Monologue/Agent_CompoundInterest_Plan/actions/runs/52511762214) Ubuntu 1445 通过、13 跳过，Windows 1449 通过、9 跳过。各有 2 条警告。Ruff、mypy 及 Windows 解析通过。未发布、未部署。19:50 再查天天基金 lsjz，000032、014978 最新均为 12 月 28 日。002340、022463 已确认。下次只对待确认项取 12 月 29 日对应净值，以实际披露时间调用 wind_confirmation，复核原决策及私有索引不变。不得用最新一条替代目标日期。起算未确认，有效 0 日。
+
+<a id="s04-nav-dependency"></a>
+### S04 净值时间与实际依赖复核（2026-12-30 上海时间）
+
+1. 结论　Owner 批准 S04-NAV-2。仅按实际决策、持仓和交易结算依赖确认观察。旧报告保留旧口径。正式私有写入及回归结果续记。
+2. 范围　基线 feature 7e7c9f9、develop edb418d。原假设、参数、周三四笔预算、交易限制与行情质量不变。只复核真实锁定且已准入的纯现金首判。
+3. 证据　先复现双代码、单日标签、披露时间及无持仓误阻断。隔离恢复原 11 版，12 月 29 日四路径无持仓、交易、预留或应收。基金管理人披露优先，014978 当日存在日期争议，必须有管理人同日证据并通过交叉核查。保存回包离线解析成功，仅作候选。
+4. 使用　通过原正式入口收盘，按需调用 wind_confirmation。query_date 为查询日，day 为经核验的估值日，disclosed_at 为实际披露时间，retrieved_at 为来源获取时间，known_at 为可用于系统计算的时点。未知时间保留空值。tracking_nav 独立跟踪，不回填交易。不能用解析成功、前日数值相同或仅有请求日期证明净值。
+5. 交付　已实现并隔离验证。交付范围限 develop，未发布、未部署、未生产验收。
+6. 欠项　首判复核回读、持续真实观察与四周评价分开报告。漏判不追补。
+7. 影响　不改实盘、账户预算、历史判断和原始成交。研究账户只追加确认记录。工程仓库不保存私人原始证据。
+8. 接续　检查私有归档最新序号、verified_start、verified_days、pending_valuation、tracking_nav 和原始决策证据。日后净值只结算对应日期和标的。所有真实操作须核对原账户及原账本。

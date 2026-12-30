@@ -177,12 +177,14 @@ def test_same_monday_window_after_sunday_failure():
     assert all(r["amount"] == "2000.0" for r in points.values())
 
 
-def test_bound_archive_round_trip(tmp_path, monkeypatch):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_bound_archive_round_trip(tmp_path, monkeypatch, legacy):
     from copy import deepcopy
 
     import test_satellite_s04_r1 as fixture
     from test_satellite_s04_data import allowed
 
+    from investor_core import satellite_journal, shadow_forward
     from investor_core.satellite_journal import open_book
     from investor_core.shadow_entry import review_id
     from investor_core.shadow_store import pack, restore
@@ -202,8 +204,37 @@ def test_bound_archive_round_trip(tmp_path, monkeypatch):
     step(root, early)
     draft["admission"] = {**allowed()["admission"], "known_at": STAMP}
     draft["admission"]["close_binding"] = review_id(draft, "fixture")
-    result = step(root, draft)
-    assert result["forward"]["verified_days"] == 0
+    if legacy:
+        with monkeypatch.context() as old:
+
+            def original_gate(state, result, *args):
+                shadow_forward.verified(state, result, *args)
+                result["forward"].pop("dependency_rule")
+                result["forward"].pop("tracking_nav")
+                state.pop("tracking_nav")
+
+            old.setattr(
+                shadow_forward,
+                "dependencies",
+                lambda state, raw, result, day: (
+                    set(raw["paths"])
+                    | {leg["instrument"]["code"] for leg in raw["shadow_plan"]["weekly"]}
+                ),
+            )
+            old.setattr(satellite_journal, "verified", original_gate)
+            prior = step(root, draft)
+        assert prior["forward"]["verified_days"] == 0
+        before = open_book(root)[0]
+        with pytest.raises(ValueError):
+            satellite_journal.review_cash_lock(root, "unrelated")
+        result = satellite_journal.review_cash_lock(root, "fixture")
+        assert result["previous"] == prior["record"]
+        assert result == satellite_journal.review_cash_lock(root, "fixture")
+        assert open_book(root)[0]["decisions"] == before["decisions"]
+    else:
+        result = step(root, draft)
+    assert result["forward"]["verified_days"] == 1
+    assert result["forward"]["tracking_nav"]
     assert result["original"] and step(root, draft) == result
     copy = tmp_path / "restored"
     restore(pack(root, public_only=True, allow_fixture=True), copy)

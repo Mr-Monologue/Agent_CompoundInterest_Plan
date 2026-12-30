@@ -53,6 +53,8 @@ def answer(r: Json, query: str, continuity: str, state: Json) -> Json:
             lines.append(f"{code} · {why}")
     if count:
         lines.append(r["forward"]["four_weeks"]["status"] + "。")
+    for locked, codes in sorted(r["forward"].get("tracking_nav", {}).items()):
+        lines.append(f"{locked} 仅跟踪净值待核实 {'、'.join(sorted(codes))}, 不影响当日估值。")
     pending = r["forward"].get("pending_valuation", {})
     for locked, codes in sorted(pending.items()):
         details = "、".join(sorted(codes)) or "四路径估值或日历"

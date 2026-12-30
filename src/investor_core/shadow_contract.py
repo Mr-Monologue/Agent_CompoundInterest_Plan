@@ -294,13 +294,18 @@ fields("weekly_channel", exact("支付宝"))
 fields("weekly_day", exact(2))
 fields("code direction proxy reference priority public_code", pattern(CODE))
 fields(
-    "day days dates valuation asof available cancel_on control_end earliest_pricing end "
-    "first_capture fixed_review_day gap_on horizon_end period review_on start through until "
+    "locked_day query_date day days dates valuation asof available cancel_on control_end "
+    "earliest_pricing end "
+    "first_capture fixed_review_day gap_on "
+    "horizon_end period review_on start through until "
     "verified_start window calendar_conflicts calendar_gaps holidays missed coverage_gaps "
     "on_time_public_days unavailable_requests trading_day",
     day,
 )
-fields("captured_at known_at opened_at retrieved_at universe_at plan_at", stamp)
+fields(
+    "reviewed_at disclosed_at captured_at known_at opened_at retrieved_at universe_at plan_at",
+    stamp,
+)
 fields("cutoff", lambda value: stamp(value) or clock(value))
 fields(
     "application confirmation pricing",
@@ -309,7 +314,8 @@ fields(
 fields("close_binding digest evidence evidence_id id initial new ongoing due", digest)
 fields("sha256 session", pattern(r"[0-9a-f]{64}"))
 fields(
-    "wind_robust active archive_allowed buy sell eligible calendar_verified channels_verified "
+    "manager_verified wind_robust active archive_allowed buy sell eligible calendar_verified "
+    "channels_verified "
     "disclosures_verified complete close_complete close_confirmed closed final is_final "
     "valuation_only "
     "market_closed funded historical_membership horizon_complete live price_only public_only "
@@ -399,6 +405,9 @@ fields("category", exact("宽基", "行业", "主题", "风格"))
 fields("outside exit_blocked", lambda value: boolean(value) or public_text(value))
 fields("realized_double", boolean)
 fields("reinvest", number)
+
+
+fields("dependency_rule", lambda value: value == "S04-NAV-2")
 
 
 def primitive(role: str, value: object) -> None:

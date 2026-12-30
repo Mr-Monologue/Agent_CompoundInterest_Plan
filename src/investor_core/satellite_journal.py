@@ -232,7 +232,12 @@ def ingest_prices(state: Json, raw: Json, paths: Json, cut: datetime, timely: bo
 def settle_prices(state: Json, raw: Json, radar: Json, cut: datetime) -> None:
     """An off-cycle receipt can only supply outstanding day/instrument pairs."""
     paths: Json = {}
-    for day, missing in state.get("pending_valuation", {}).items():
+    for day, missing in (
+        *state.get("pending_valuation", {}).items(),
+        *state.get("tracking_nav", {}).items(),
+    ):
+        if raw["admission"].get("locked_day", day) != day:
+            continue
         for code, basis in missing.items():
             point = radar["paths"].get(code, {}).get(day)
             if not point or raw["paths"][code]["basis"] != basis or code in radar["gaps"]:
@@ -422,11 +427,16 @@ def run(
     receipt = bool(approved_packet and approved_packet.get("admission", {}).get("valuation_only"))
     if receipt and (not state.get("admitted_plan") or not state.get("days")):
         raise ValueError("没有已锁定的前瞻账户")
+    settlement = None
+    if receipt and approved_packet:
+        settlement = approved_packet["admission"].get("locked_day", state["days"][-1])
+        if settlement not in state["decisions"]:
+            raise ValueError("没有对应日收盘判断")
     plan = (
         admit(
             approved_packet,
             datetime.now(LOCAL),
-            settlement_day=state["days"][-1] if receipt else None,
+            settlement_day=settlement,
         )
         if approved_packet is not None
         else None
@@ -711,4 +721,102 @@ def run(
     publish(root, state, result)
     if not previous:
         (root.parent / ("." + root.name + "-s03-index") / "pending").unlink(missing_ok=True)
+    return result
+
+
+def review_cash_lock(root: Path, account: str) -> Json:
+    """Append a dependency review for a previously admitted cash-only first close."""
+    state, last = open_book(root)
+    if not account or state.get("account") != account or last.get("mode") != "PUBLIC":
+        raise ValueError("需恢复原公开研究账户")
+    if last["forward"].get("reviewed_at"):
+        return last
+    if not state.get("admitted_plan"):
+        raise ValueError("未准入的账户禁止追认")
+    day = state["admitted_plan"]["start"]
+    decision = state["decisions"][day]
+    evidence = decision["evidence"]
+    snapshot = load(root / "snapshots" / (evidence + ".json"))
+    raw = snapshot["raw"]
+    check_binding(raw, account)
+    if (
+        version_key(snapshot) != evidence
+        or raw["captured_at"] != decision["cutoff"]
+        or decision["cutoff"][:10] != day
+        or state["days"][-1] != day
+        or last["valuation"] != day
+        or state.get("verified")
+        or set(state.get("pending_valuation", {})) != {day}
+        or state["calendar_gaps"]
+        or state["calendar_conflicts"]
+        or last["forward"].get("dependency_rule")
+    ):
+        raise ValueError("只允许复核旧版已准入的首判")
+    original = next(
+        load(path)["result"]
+        for path in (root / "records").glob("*.json")
+        if load(path)["result"]["evidence_id"] == evidence
+    )
+    admission = original["forward"]["admission"]
+    if (
+        original["original"] != decision
+        or original["status"] != "收盘"
+        or not admission["market"]
+        or not raw.get("admission", {}).get("live")
+        or admission["regular_due"]
+        or not all(admission["comparable"].values())
+        or original["calendar_gaps"]
+        or original["calendar_conflicts"]
+        or day not in original["forward"]["pending_valuation"]
+    ):
+        raise ValueError("缺少原始准入证据")
+    for projection in (original["projection"], last["projection"], project(state)):
+        for name in ("cash", "regular", "dynamic", "staged"):
+            row = projection["curves"][name][-1]
+            if (
+                row["day"] != day
+                or row.get("positions")
+                or row["actions"]
+                or D(row.get("units", "0"))
+                or row["equity"] is None
+                or D(row["cash"]) != D(row["equity"])
+                or any(D(row[k]) for k in ("reserved", "receivable", "market", "fees"))
+            ):
+                raise ValueError("存在持仓、交易或未结算款项")
+    now = datetime.now(LOCAL)
+    if now < clock(last["cutoff"]):
+        raise ValueError("复核时间不可早于原记录")
+    state.setdefault("tracking_nav", {})[day] = state["pending_valuation"][day]
+    state["pending_valuation"][day] = {}
+    state["events"].append(
+        dict(day=str(now.date()), status="估值确认", kind="估值确认", evidence=last["evidence_id"])
+    )
+    result = {
+        **last,
+        "previous": last["record"],
+        "sequence": len(state["events"]),
+        "cutoff": now.isoformat(),
+        "latency_calendar_days": (now.date() - date.fromisoformat(day)).days,
+        "status": "估值确认",
+        "change": "估值确认",
+        "original": decision,
+        "revision": None,
+    }
+    del result["record"]
+    report(result, state)
+    verified(state, result, False, True, raw)
+    if state.get("verified") != {day: evidence}:
+        raise ValueError("未通过四路径复核")
+    result["forward"].update(
+        verified_start=day,
+        verified_days=1,
+        evidence=state["verified"],
+        reason="仅计已确认四路径估值的按时首判",
+        four_weeks=four_weeks(state, result),
+        reviewed_at=now.isoformat(),
+    )
+    name = version_key(result) + ".json"
+    result["record"] = "shadow://reports/" + name
+    save_once(root / "reports" / name, result)
+    publish(root, state, result)
     return result
