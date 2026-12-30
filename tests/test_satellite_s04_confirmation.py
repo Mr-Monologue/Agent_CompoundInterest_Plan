@@ -170,3 +170,21 @@ def test_late_provisional_series_cannot_settle(tmp_path, advance):
     with pytest.raises(ValueError):
         advance(root, raw)
     assert open_book(root)[1] == first
+
+
+def test_unavailable_leg_is_tracking_until_held(tmp_path, advance):
+    root = tmp_path / "book"
+    advance(root, packet(0))
+    raw = packet(1, {1})
+    raw["paths"]["800002"]["rows"].pop()
+    result = advance(root, raw)
+    assert result["forward"]["verified_days"] == 1
+    assert result["forward"]["tracking_nav"] == {result["valuation"]: {"800002": "UNIT_NAV"}}
+    assert regular(result)["reserved"] == "80.00"
+    second = advance(root, packet(2))
+    assert not second["forward"]["tracking_nav"]
+    third = advance(root, late(3))
+    assert third["forward"]["verified_days"] == 2
+    assert third["forward"]["pending_valuation"][third["valuation"]] == {"800001": "UNIT_NAV"}
+    assert third["comparison"]["paths"]["regular"]["equity"] is None
+    assert advance(root, packet(4))["forward"]["verified_days"] == 4

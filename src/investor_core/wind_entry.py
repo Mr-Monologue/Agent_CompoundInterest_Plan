@@ -139,6 +139,24 @@ def verified_etf(series: Json, rows: Json, checks: dict[str, Json], cut: datetim
     return {**series, "rows": out, "wind_robust": any(a != b for a, b in bounds)}
 
 
+# Disputed observations require explicit same-date manager evidence. Never copy
+# a previous NAV or infer publication from a matching number.
+DISPUTED_NAV = frozenset({("014978", "2026-12-29")})
+
+
+def _nav_clock(fact: Json, day: str, cut: datetime) -> None:
+    if not fact.get("known_at") or not _known_after_close(fact, day):
+        raise ValueError("缺少实际可知时间")
+    known = clock(fact["known_at"])
+    retrieved = clock(fact["retrieved_at"]) if fact.get("retrieved_at") else None
+    disclosed = clock(fact["disclosed_at"]) if fact.get("disclosed_at") else None
+    if known > cut or not (disclosed or retrieved or known) <= (retrieved or known) <= known:
+        raise ValueError("净值时间证据不符")
+    for stamp in (disclosed, retrieved):
+        if stamp and not _known_after_close({"known_at": stamp.isoformat()}, day):
+            raise ValueError("估值日尚未收盘")
+
+
 def nav_path(
     code: str,
     result: Json,
@@ -163,15 +181,29 @@ def nav_path(
     rows = []
     for d in sorted(observed):
         other = reference[d]
+        # A dated vendor cell is a candidate, never proof of publication.
+        manager = other.get("manager")
+        # The owner documented a date conflict on this specific vendor observation.
+        if (code, d) in DISPUTED_NAV and manager is None:
+            raise ValueError("该日净值有争议, 需要管理人同日披露")
+        fact = manager if manager is not None else other
+        if fact.get("day") != d or fact.get("code") != code or D(fact["nav"]) != D(observed[d]):
+            raise ValueError("管理人披露或独立净值日期、标的、金额不符")
+        if manager is not None and fact.get("source") != "manager":
+            raise ValueError("未确认管理人来源")
+        _nav_clock(other, d, cut)
+        if manager is not None:
+            _nav_clock(manager, d, cut)
+        query = other.get("query_date")
+        if query and not date.fromisoformat(d) <= date.fromisoformat(query) <= cut.date():
+            raise ValueError("查询日与估值日不符")
         if d in cash:
             raise ValueError("非零分红须取得 Wind 每份分配证据")
         distribution = "0"
         if (
             other["code"] != code
-            or not _known_after_close(other, d)
-            or other.get("day", d) != d
+            or other.get("day") != d
             or other["source"] != "eastmoney"
-            or clock(other["known_at"]) > cut
             or D(other["nav"]) != D(observed[d])
             or D(other["distribution"]) != D(distribution)
         ):
@@ -181,6 +213,10 @@ def nav_path(
                 day=d,
                 price=observed[d],
                 distribution=distribution,
+                query_date=query,
+                disclosed_at=fact.get("disclosed_at"),
+                retrieved_at=fact.get("retrieved_at"),
+                manager_verified=manager is not None,
                 known_at=cut.isoformat(),
                 source="wind-" + code,
             )
@@ -208,7 +244,11 @@ def verify_wind(packet: Json) -> None:
         elif (
             path["basis"] != "UNIT_NAV"
             or code not in wind.WEEKLY_CODES
-            or any(r.get("distribution") is None for r in path["rows"])
+            or any(
+                r.get("distribution") is None
+                or ((code, r["day"]) in DISPUTED_NAV and r.get("manager_verified") is not True)
+                for r in path["rows"]
+            )
         ):
             raise ValueError("基金复权依据不全")
         if (
@@ -318,7 +358,7 @@ def wind_confirmation(locked: Json, account: str, cut: datetime, nav: Json) -> J
         )
     packet["captured_at"] = cut.isoformat()
     proof = packet["admission"]
-    proof.update(valuation_only=True, known_at=cut.isoformat())
+    proof.update(valuation_only=True, locked_day=str(original.date()), known_at=cut.isoformat())
     proof["close_binding"] = review_id(packet, account)
     checked_sources(packet)
     check_binding(packet, account)

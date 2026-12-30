@@ -973,14 +973,23 @@ def nav_values(result: Json, days: list[date], fund: str) -> dict[str, str]:
         label = rf"{stamp(days[0])}至{stamp(days[-1])}每日的单位净值"
         metadata = {"证券简称", "基金简称", "单位净值币种"}
         if len(days) == 1 and fund in WEEKLY_CODES:
-            label = rf"(?:{label}|{stamp(days[0])}的单位净值)"
+            label = rf"(?:{label}|{stamp(days[0])}的?单位净值)"
             metadata.add("基金成立日")
         (nav,) = [n for n in names if n == "单位净值" or re.fullmatch(label, n)]
-        (code,) = set(names) & {"WIND代码", "代码", "基金代码", "证券代码", "WINDCODE", "WIND_CODE"}
+        identifiers = set(names) & {
+            "WIND代码",
+            "代码",
+            "基金代码",
+            "证券代码",
+            "WINDCODE",
+            "WIND_CODE",
+        }
+        if identifiers != {"WIND代码", "基金代码"} and len(identifiers) != 1:
+            raise ValueError
         (day_col,) = set(names) & {"日期", "净值日期", "交易日期"}
         if (
             len(set(names)) != len(names)
-            or set(names) - {code, nav, day_col} - metadata
+            or set(names) - identifiers - {nav, day_col} - metadata
             or not isinstance(table["rows"], list)
         ):
             raise ValueError
@@ -992,7 +1001,7 @@ def nav_values(result: Json, days: list[date], fund: str) -> dict[str, str]:
             ):
                 raise ValueError
         cols[names.index(nav)] = {**cols[names.index(nav)], "name": "单位净值"}
-        cols[names.index(code)] = {**cols[names.index(code)], "name": "基金代码"}
+        # _nav_row checks every identifier against the requested share class.
         observed = {}
         for row in table["rows"]:
             if not isinstance(row, list):

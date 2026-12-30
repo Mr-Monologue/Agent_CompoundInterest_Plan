@@ -363,7 +363,7 @@ def allocate(state: Json, trials: list[Json], style: str) -> None:
             cash -= need
 
 
-def regular(state: Json) -> list[Json]:
+def regular(state: Json, pricing: dict[str, set[str]] | None = None) -> list[Json]:
     """The locked recurring program spends from its own identical opening cash."""
     spec = state["policy"]["dca"] or state.get("admitted_plan")
     if not spec:
@@ -403,8 +403,21 @@ def regular(state: Json) -> list[Json]:
                     order["cancelled"] = True
                     actions.append(prefix + (reason or "条款变化"))
                     continue
+                if pricing is not None:
+                    pricing.setdefault(day, set()).add(code)
                 point = state["fills"].get(code, {}).get(day)
                 if not point or not comparable(state, code, day):
+                    if pricing is not None:
+                        # Identify other live orders at this same pricing endpoint.
+                        for pending in orders:
+                            if pending.get("cancelled") or pending["price"] != i:
+                                continue
+                            instrument = pending["instrument"]
+                            terms = terms_on(state, instrument["code"], day, pending["terms"])
+                            if same_terms(pending["terms"], terms) and not gate(
+                                {**instrument, "terms": terms}, day, pending["amount"]
+                            ):
+                                pricing[day].add(instrument["code"])
                     return rows
                 fee = amount * D(terms["buy_fee"])
                 lots[code].append(

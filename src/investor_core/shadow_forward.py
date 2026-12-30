@@ -9,7 +9,7 @@ from decimal import Decimal as D
 from pathlib import Path
 
 from investor_core.personal_brief import Json, load
-from investor_core.satellite_radar import at_cut, clock, sense
+from investor_core.satellite_radar import at_cut, clock, gate, sense
 from investor_core.satellite_value import comparison
 from investor_core.shadow_quality import calendar
 
@@ -248,6 +248,58 @@ def admit(raw: Json, now: datetime, *, settlement_day: str | None = None) -> Jso
     return locked
 
 
+def dependencies(state: Json, raw: Json, result: Json, day: str) -> set[str]:
+    """Freeze dependencies from the decision and ledger, never from a later quote."""
+    required: set[str] = set()
+    curves = result["projection"]["curves"]
+    for route in ("regular", "dynamic", "staged"):
+        row = next((r for r in curves[route] if r["day"] == day), None)
+        if row:
+            required.update(c for c, p in row.get("positions", {}).items() if D(p["units"]))
+            if route == "regular" and D(row.get("units", "0")):
+                required.add(raw["original"]["code"])
+    plan = raw["shadow_plan"]
+    if "weekly" in plan:
+        if date.fromisoformat(day).weekday() == plan["weekly_day"]:
+            for leg in plan["weekly"]:
+                fund = leg["instrument"]
+                if not gate(fund, day, D(leg["amount"])):
+                    required.add(fund["code"])
+    elif day in plan["regular"]["dates"] and not gate(
+        raw["original"], day, D(plan["regular"]["amount"])
+    ):
+        required.add(raw["original"]["code"])
+    if not curves["regular"] or curves["regular"][-1]["day"] != day:
+        from investor_core.satellite_account import regular
+
+        pricing: dict[str, set[str]] = {}
+        regular(state, pricing)
+        required.update(pricing.get(day, set()))
+        if curves["regular"]:
+            required.update(curves["regular"][-1].get("positions", {}))
+    active = {r["code"] for r in result["brief"]["market"]["all"] if r["signals"]}
+    for fund in raw.get("funds", []):
+        if fund.get("venue") == "OTC" and fund.get("proxy") in active and not gate(fund, day):
+            required.add(fund["code"])
+    return required
+
+
+def unresolved(state: Json, day: str, requirements: Json) -> Json:
+    missing = {}
+    for code, basis in requirements.items():
+        point = state["marks"].get(code, {}).get(day, {})
+        if (
+            point.get("basis") != "TOTAL_RETURN"
+            or day in state["invalid"].get(code, [])
+            or (
+                basis == "UNIT_NAV"
+                and ("unit_nav" not in point or point.get("distribution") is None)
+            )
+        ):
+            missing[code] = basis
+    return missing
+
+
 def verified(
     state: Json, result: Json, first: bool, authorized: bool, raw: Json | None = None
 ) -> None:
@@ -273,16 +325,27 @@ def verified(
         return
     today = result["cutoff"][:10]
     waiting = state.setdefault("pending_valuation", {})
+    tracking = state.setdefault("tracking_nav", {})
     if first and result["status"] == "收盘" and today == result["valuation"]:
         legs = raw["shadow_plan"].get("weekly", [])
         instruments = [leg["instrument"] for leg in legs] or [raw["original"]]
         instruments.extend(f for f in raw.get("funds", []) if f.get("venue") == "OTC")
         required = {f["code"] for f in instruments}
         required.update(c for c, p in raw["paths"].items() if p["basis"] == "UNIT_NAV")
+        needed = dependencies(state, raw, result, today)
+        required.update(needed)
         waiting[today] = {
             c: raw["paths"].get(c, {}).get("basis", "UNIT_NAV") for c in sorted(required)
         }
 
+        tracking[today] = {c: b for c, b in waiting[today].items() if c not in needed}
+        waiting[today] = {c: b for c, b in waiting[today].items() if c in needed}
+    for day, optional in list(tracking.items()):
+        if missing := unresolved(state, day, optional):
+            tracking[day] = missing
+        else:
+            del tracking[day]
+    result["forward"].update(tracking_nav=tracking, dependency_rule="S04-NAV-2")
     curves = result["projection"]["curves"]
     complete = set.intersection(
         *({r["day"] for r in curves[name] if r.get("equity") is not None} for name in routes)
@@ -290,18 +353,7 @@ def verified(
     confirmed = state.setdefault("confirmed_by", {})
     pending: Json = {}
     for day, requirements in list(waiting.items()):
-        missing = {}
-        for code, basis in requirements.items():
-            point = state["marks"].get(code, {}).get(day, {})
-            if (
-                point.get("basis") != "TOTAL_RETURN"
-                or day in state["invalid"].get(code, [])
-                or (
-                    basis == "UNIT_NAV"
-                    and ("unit_nav" not in point or point.get("distribution") is None)
-                )
-            ):
-                missing[code] = basis
+        missing = unresolved(state, day, requirements)
         if (
             missing
             or day not in complete
